@@ -48,8 +48,10 @@ jobs:
       fail-fast: false
       matrix:
         # macOS is not redundant: it has no sha256sum, so it is the only place
-        # the shasum branch runs at all.
-        os: [ubuntu-latest, macos-latest]
+        # the shasum branch runs at all. The arm64 Linux runner is the only place
+        # the aarch64 binary is ever executed -- `file` says what a build claims
+        # to be, and this says it runs.
+        os: [ubuntu-latest, ubuntu-22.04-arm, macos-latest]
     steps:
       - uses: actions/checkout@v4
 
