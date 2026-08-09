@@ -8,17 +8,22 @@ handles discovery, NAT traversal, and relay fallback.
 
 ## Install
 
-Tagging `v*` attaches one binary per platform to a GitHub release. The
-repository is private, so fetching one needs an authenticated `gh`:
+Tagging `v*` attaches one binary per platform to a GitHub release. Nothing to
+install first, and no account needed:
 
 ```sh
-gh release download --repo Lincyaw/ig -p ig-aarch64-apple-darwin -O ig
-chmod +x ig
+base=https://github.com/Lincyaw/ig/releases/latest/download
+curl -fsSLO $base/ig-x86_64-unknown-linux-gnu
+curl -fsSLO $base/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS      # shasum -a 256 -c on macOS
+install -m 755 ig-x86_64-unknown-linux-gnu ~/.local/bin/ig
 ```
 
-Pick `ig-aarch64-apple-darwin` (Apple Silicon), `ig-x86_64-apple-darwin`
-(Intel Mac), or `ig-x86_64-unknown-linux-gnu`; `SHA256SUMS` covers all three.
-`ig upgrade` replaces the binary later.
+Swap in `ig-aarch64-apple-darwin` (Apple Silicon) or `ig-x86_64-apple-darwin`
+(Intel Mac). Keep the asset's own name until after the checksum: `SHA256SUMS`
+lists it under that name, so renaming first leaves nothing for it to check.
+
+`ig upgrade` replaces the binary later, and needs no account either.
 
 Or build it: `cargo build --release`. There is no Windows build.
 

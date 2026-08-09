@@ -125,7 +125,8 @@ would this run".
 
 `ig upgrade` replaces the binary with the latest release, checked against the
 release's `SHA256SUMS`. It does not restart anything -- a running daemon keeps
-executing the old code until `ig autostart restart`. On a private repository it
+executing the old code until `ig autostart restart`. It needs no `gh` and no
+token; on a private repository it
 needs `GH_TOKEN`/`GITHUB_TOKEN` or a logged-in `gh`.
 
 What you declare over the control socket -- grants, backends, `port bind`

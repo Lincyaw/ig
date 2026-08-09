@@ -34,8 +34,8 @@ struct Release {
 #[derive(Deserialize)]
 struct Asset {
     name: String,
-    /// The API url, not `browser_download_url`: only this one accepts a token,
-    /// and the repository is private.
+    /// The API url, not `browser_download_url`: this one works with or without
+    /// a token, so the same path serves a public repository and a private one.
     url: String,
 }
 
@@ -167,8 +167,11 @@ fn is_newer(latest: &str, current: &str) -> bool {
 // ============================================================================
 
 /// A token from the environment, or whatever `gh` is already logged in with.
-/// Falling back to `gh` means a machine where you have used `gh` needs no
-/// setup, while a bare server only needs one exported variable.
+///
+/// Entirely optional: the repository is public, so an upgrade needs no
+/// credentials at all and `gh` need not be installed. A token only raises the
+/// unauthenticated API rate limit, and would be needed again if the repository
+/// were ever made private.
 fn token() -> Option<String> {
     for var in ["GH_TOKEN", "GITHUB_TOKEN"] {
         if let Ok(token) = std::env::var(var) {
@@ -224,15 +227,19 @@ async fn get(
 
     let status = response.status();
     if !status.is_success() {
-        // A private repository with no credentials looks exactly like one that
-        // does not exist, so say what to do about both.
+        // The repository is public, so none of this needs credentials. When it
+        // refuses anyway the likeliest reason is the unauthenticated API rate
+        // limit, which is per address and easy to reach on a shared one -- and a
+        // repository that has been made private looks exactly the same. A token
+        // fixes both, so it is worth suggesting, but not as though it were
+        // required.
         let kind = match status.as_u16() {
             401 | 403 => ErrorKind::Denied,
             404 => ErrorKind::NotFound,
             _ => ErrorKind::Unavailable,
         };
         let hint = if token.is_none() {
-            "; set GH_TOKEN or run `gh auth login` -- the repository is private"
+            "; if this is the API rate limit, set GH_TOKEN or run `gh auth login`"
         } else {
             ""
         };

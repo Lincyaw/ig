@@ -113,7 +113,7 @@ CLI flag > environment variable > built-in default.
 | `IG_FORMAT` | `--format` | `text` |
 | `IG_QUIET` | `--quiet` | off |
 | `RUST_LOG` | | `ig=info` (`ig=warn` under `--quiet`). Wins where it names `ig`, or sets a bare level; a directive for another crate leaves ig's own default in place |
-| `GH_TOKEN`, `GITHUB_TOKEN` | | `upgrade` only; falls back to `gh auth token` |
+| `GH_TOKEN`, `GITHUB_TOKEN` | | `upgrade` only, and optional: the releases are public. Falls back to `gh auth token`. Raises the API rate limit |
 
 The daemon's secret key lives at `$XDG_STATE_HOME/ig/key`, falling back to
 `~/.local/state/ig/key`. Override with `--key`. Pins are stored beside it as
