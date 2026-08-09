@@ -90,6 +90,17 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
+    /// Every kind. `--dump-schema` walks this instead of carrying its own copy
+    /// of the exit code table, which could drift from `exit_code` below.
+    pub const ALL: [ErrorKind; 6] = [
+        ErrorKind::Internal,
+        ErrorKind::Invalid,
+        ErrorKind::NotFound,
+        ErrorKind::Denied,
+        ErrorKind::Conflict,
+        ErrorKind::Unavailable,
+    ];
+
     /// Exit code for this failure. 0-9 are kept portable; see docs/CONTRACT.md.
     pub fn exit_code(self) -> i32 {
         match self {
@@ -99,6 +110,19 @@ impl ErrorKind {
             ErrorKind::Conflict => 5,
             ErrorKind::Unavailable => 7,
             ErrorKind::Internal => 1,
+        }
+    }
+
+    /// One line, for the schema. Exhaustive on purpose: a new kind cannot be
+    /// added without deciding what to call it here.
+    pub fn describe(self) -> &'static str {
+        match self {
+            ErrorKind::Invalid => "invalid arguments or request",
+            ErrorKind::NotFound => "not found",
+            ErrorKind::Denied => "denied",
+            ErrorKind::Conflict => "conflict",
+            ErrorKind::Unavailable => "daemon unavailable",
+            ErrorKind::Internal => "internal error",
         }
     }
 }

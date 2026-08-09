@@ -87,6 +87,17 @@ fn bind_control_socket(path: &Path) -> Result<UnixListener> {
         {
             let _ = std::fs::remove_file(path);
         }
+        // The path itself cannot hold a socket -- too long for sockaddr_un, or
+        // a component that is not a directory. There is no ambiguity about who
+        // holds it to report, and it is the argument that is wrong, so say so
+        // and exit 2 rather than 1.
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            return Err(Failure::new(
+                ErrorKind::Invalid,
+                format!("{} cannot be a socket path: {e}", path.display()),
+            )
+            .into())
+        }
         Err(e) => {
             return Err(anyhow!(
                 "cannot tell whether a daemon holds {}: {e}",

@@ -24,16 +24,17 @@ pub fn dump(cmd: &Command) -> Result<String> {
 
 /// The portable half of the exit code table, emitted so a caller can map codes
 /// without reading the docs.
+///
+/// Built from `ErrorKind` rather than written out here. A hand-kept copy would
+/// be the one thing in this file that can drift from the code it describes,
+/// which is exactly what the module exists to avoid.
 fn exit_codes() -> Value {
-    json!({
-        "0": "success",
-        "1": "internal error",
-        "2": "invalid arguments or request",
-        "3": "not found",
-        "4": "denied",
-        "5": "conflict",
-        "7": "daemon unavailable",
-    })
+    let mut out = serde_json::Map::new();
+    out.insert("0".to_string(), json!("success"));
+    for kind in crate::protocol::ErrorKind::ALL {
+        out.insert(kind.exit_code().to_string(), json!(kind.describe()));
+    }
+    Value::Object(out)
 }
 
 fn describe(cmd: &Command) -> Value {

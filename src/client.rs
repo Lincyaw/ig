@@ -122,14 +122,24 @@ fn build_request(command: Command) -> Result<Request> {
 async fn send(socket_path: &Path, request: &Request) -> Result<Response> {
     // A missing socket is an environment problem, not a bad request: its own
     // exit code lets a caller tell "start the daemon" from "fix your arguments".
+    // A path that could never hold a socket at all -- too long for sockaddr_un
+    // -- is the second of those, and telling someone to start a daemon they
+    // could not reach either way just sends them the wrong direction.
     let stream = UnixStream::connect(socket_path).await.map_err(|e| {
-        Failure::new(
-            ErrorKind::Unavailable,
-            format!(
-                "cannot reach the daemon at {} ({e}); start it with `ig daemon`",
-                socket_path.display()
-            ),
-        )
+        if e.kind() == std::io::ErrorKind::InvalidInput {
+            Failure::new(
+                ErrorKind::Invalid,
+                format!("{} cannot be a socket path: {e}", socket_path.display()),
+            )
+        } else {
+            Failure::new(
+                ErrorKind::Unavailable,
+                format!(
+                    "cannot reach the daemon at {} ({e}); start it with `ig daemon`",
+                    socket_path.display()
+                ),
+            )
+        }
     })?;
 
     let (reader, mut writer) = stream.into_split();
