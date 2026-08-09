@@ -12,25 +12,34 @@
 //! top after this file is restored. Otherwise removing `-e 22` from a unit
 //! would leave the port exposed forever, because an earlier boot had recorded
 //! it -- a config file you cannot edit your way out of.
+//!
+//! That distinction is kept by making `State` the record itself rather than a
+//! summary of live state. The daemon holds one, the control socket is the only
+//! thing that edits it, and saving writes it out verbatim. Reading the answer
+//! back off the running daemon instead -- which is what a `snapshot()` over the
+//! live grant and service tables amounts to -- cannot tell an overlay from a
+//! declaration, so the first `expose` after boot would quietly adopt every
+//! `-e`, `--service` and `--bind` the unit file happened to pass.
 
 use crate::service::BackendSpec;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Bumped when a field changes meaning. A daemon that meets a newer file stops
 /// rather than guessing at it and writing the guess back.
 const VERSION: u32 = 1;
 
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct State {
     #[serde(default)]
     pub version: u32,
     /// `(port, grantee)`, flat rather than keyed by port: one port can be
-    /// granted to several peers, and a map would bury that.
+    /// granted to several peers, and a map would bury that. A set, so granting
+    /// twice records once and the file has a stable order.
     #[serde(default)]
-    pub grants: Vec<(u16, String)>,
+    pub grants: BTreeSet<(u16, String)>,
     /// What each exposed port is backed by, when something was declared.
     #[serde(default)]
     pub services: BTreeMap<u16, BackendSpec>,
@@ -42,6 +51,59 @@ pub struct State {
 impl State {
     pub fn is_empty(&self) -> bool {
         self.grants.is_empty() && self.services.is_empty() && self.binds.is_empty()
+    }
+
+    /// Record a grant, and the backend it was declared with if any.
+    pub fn grant(&mut self, port: u16, grantees: &[String], backend: Option<&BackendSpec>) {
+        for grantee in grantees {
+            self.grants.insert((port, grantee.clone()));
+        }
+        if let Some(spec) = backend {
+            self.services.insert(port, spec.clone());
+        }
+    }
+
+    /// Forget a grant. Losing the last grantee retires the port's backend with
+    /// it, the same rule the live registry follows: a port nobody can reach has
+    /// no backend to describe.
+    pub fn revoke(&mut self, port: u16, grantee: Option<&str>) {
+        match grantee {
+            Some(grantee) => {
+                self.grants.remove(&(port, grantee.to_string()));
+            }
+            None => self.grants.retain(|(p, _)| *p != port),
+        }
+        if !self.grants.iter().any(|(p, _)| *p == port) {
+            self.services.remove(&port);
+        }
+    }
+
+    /// Forget every grant naming `grantee`, for `peer rm`.
+    pub fn revoke_grantee(&mut self, grantee: &str) {
+        let ports: Vec<u16> = self
+            .grants
+            .iter()
+            .filter(|(_, g)| g == grantee)
+            .map(|(p, _)| *p)
+            .collect();
+        self.grants.retain(|(_, g)| g != grantee);
+        for port in ports {
+            if !self.grants.iter().any(|(p, _)| *p == port) {
+                self.services.remove(&port);
+            }
+        }
+    }
+
+    /// Record where an announced port should land, or forget the remap.
+    pub fn remap(&mut self, port: u16, local: Option<u16>) {
+        match local {
+            Some(local) => {
+                self.binds.insert(port, local);
+            }
+            None => {
+                self.binds.remove(&port);
+            }
+        }
     }
 }
 
@@ -82,18 +144,12 @@ impl Store {
         Ok(state)
     }
 
-    /// The version is stamped here rather than by every caller, so a snapshot
+    /// The version is stamped here rather than by every caller, so a record
     /// built elsewhere cannot forget it and write a file that reads as v0.
     pub fn save(&self, state: &State) -> Result<()> {
-        write_json(
-            &self.path,
-            &State {
-                version: VERSION,
-                grants: state.grants.clone(),
-                services: state.services.clone(),
-                binds: state.binds.clone(),
-            },
-        )
+        let mut out = state.clone();
+        out.version = VERSION;
+        write_json(&self.path, &out)
     }
 }
 
@@ -158,20 +214,56 @@ mod tests {
         assert!(store.load().unwrap().is_empty());
     }
 
+    fn tcp(upstream: &str) -> BackendSpec {
+        BackendSpec::Tcp {
+            upstream: upstream.to_string(),
+        }
+    }
+
+    #[test]
+    fn granting_twice_records_once() {
+        let mut state = State::default();
+        state.grant(22, &["abc".into()], Some(&tcp("a:1")));
+        state.grant(22, &["abc".into()], Some(&tcp("a:1")));
+        assert_eq!(state.grants.len(), 1);
+    }
+
+    #[test]
+    fn the_last_grantee_takes_the_backend_with_it() {
+        let mut state = State::default();
+        state.grant(22, &["abc".into(), "def".into()], Some(&tcp("a:1")));
+
+        state.revoke(22, Some("abc"));
+        assert!(state.services.contains_key(&22), "still granted to def");
+
+        state.revoke(22, Some("def"));
+        assert!(
+            !state.services.contains_key(&22),
+            "a port nobody can reach kept its backend"
+        );
+    }
+
+    #[test]
+    fn removing_a_peer_takes_the_ports_only_it_could_reach() {
+        let mut state = State::default();
+        state.grant(22, &["abc".into()], Some(&tcp("a:1")));
+        state.grant(80, &["abc".into(), "def".into()], Some(&tcp("b:1")));
+
+        state.revoke_grantee("abc");
+        assert!(!state.services.contains_key(&22), "22 was abc's alone");
+        assert!(state.services.contains_key(&80), "80 is still def's");
+        assert_eq!(state.grants, [(80, "def".to_string())].into());
+    }
+
     #[test]
     fn what_was_saved_comes_back() {
         let (_dir, store) = store();
         let mut state = State {
-            grants: vec![(22, "abc".into()), (22, "def".into())],
+            grants: [(22, "abc".into()), (22, "def".into())].into(),
             ..State::default()
         };
         state.binds.insert(22, 2222);
-        state.services.insert(
-            5432,
-            BackendSpec::Tcp {
-                upstream: "db:5432".into(),
-            },
-        );
+        state.services.insert(5432, tcp("db:5432"));
 
         store.save(&state).unwrap();
         let back = store.load().unwrap();

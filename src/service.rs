@@ -24,7 +24,7 @@
 //! satisfying its supertraits, so an iroh stream only has to implement those to
 //! be accepted everywhere a TCP socket would be.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
@@ -266,18 +266,15 @@ enum Backend {
 impl Backend {
     fn describe(&self) -> String {
         match self {
-            Backend::Http { routes, .. } => {
-                format!(
-                    "http ({routes} route{})",
-                    if *routes == 1 { "" } else { "s" }
-                )
-            }
+            Backend::Http { routes, .. } => plural_routes(*routes),
             Backend::Tcp(upstream) => format!("tcp {upstream}"),
             Backend::Unix(path) => format!("unix {}", path.display()),
         }
     }
 }
 
+/// Shared with `BackendSpec::describe` so a dry run and the `list` that follows
+/// it word the same backend the same way.
 fn plural_routes(n: usize) -> String {
     format!("http ({n} route{})", if n == 1 { "" } else { "s" })
 }
@@ -287,16 +284,13 @@ fn plural_routes(n: usize) -> String {
 /// Mutable at runtime, because everything else about an exposed port is: a port
 /// is granted and revoked live over the control socket, and a backend that
 /// needed a daemon restart would be the one static thing in a dynamic system.
-/// A declaration and what was built from it. The spec is kept because a built
-/// backend cannot be turned back into one -- the http arm moves its routes into
-/// the proxy -- and without it a restart could not replay what it was told.
-struct Declared {
-    spec: Arc<BackendSpec>,
-    backend: Backend,
-}
-
+///
+/// Only what is serving right now. Replaying declarations across a restart is
+/// the record's job (`state.rs`), which is why nothing here keeps a copy of the
+/// spec it was built from: two sources for "what was declared" is how one of
+/// them ends up holding this run's `--service` overlay.
 pub struct Services {
-    backends: std::sync::RwLock<HashMap<u16, Declared>>,
+    backends: std::sync::RwLock<HashMap<u16, Backend>>,
     /// Where a port with no declared backend forwards to. Modelled as a
     /// fallback backend rather than a branch at the call site, so every port is
     /// served by exactly one mechanism.
@@ -342,27 +336,10 @@ impl Services {
     /// Declare what `port` is backed by, replacing any previous declaration.
     /// Re-exposing a port with a new backend is a redirect, not an error.
     pub fn register(&self, port: u16, spec: BackendSpec) -> Result<()> {
-        let backend = self.build(port, spec.clone())?;
+        let backend = self.build(port, spec)?;
         info!("service on port {} ({})", port, backend.describe());
-        self.backends.write().unwrap().insert(
-            port,
-            Declared {
-                spec: Arc::new(spec),
-                backend,
-            },
-        );
+        self.backends.write().unwrap().insert(port, backend);
         Ok(())
-    }
-
-    /// Every declaration, for persisting. Only ports something was declared
-    /// for: a port on the default forward has nothing to record.
-    pub fn snapshot(&self) -> BTreeMap<u16, BackendSpec> {
-        self.backends
-            .read()
-            .unwrap()
-            .iter()
-            .map(|(port, declared)| (*port, (*declared.spec).clone()))
-            .collect()
     }
 
     /// Same, but refuse to overwrite. Used when applying the startup file, where
@@ -397,7 +374,7 @@ impl Services {
             .read()
             .unwrap()
             .get(&port)
-            .map(|declared| declared.backend.clone())
+            .cloned()
             .unwrap_or_else(|| Backend::Tcp(SocketAddr::new(self.host, port).to_string()))
     }
 
@@ -406,7 +383,7 @@ impl Services {
     /// because "nothing was declared here" is what a reader wants to know.
     pub fn describe(&self, port: u16) -> String {
         match self.backends.read().unwrap().get(&port) {
-            Some(declared) => declared.backend.describe(),
+            Some(backend) => backend.describe(),
             None => format!("default {}:{}", self.host, port),
         }
     }

@@ -31,7 +31,12 @@ pub struct Daemon {
     tokens: Arc<Tokens>,
     /// What every service registers against, and what `list` describes from
     services: Arc<Services>,
-    /// Where grants, backends, and binds are written so a restart keeps them
+    /// What the control socket has been told, verbatim -- the thing that is
+    /// written out and restored. Deliberately not derived from the live tables
+    /// above: those also hold this run's `-e`, `--service` and `--bind`
+    /// overlay, and nothing in them says which is which.
+    record: RwLock<State>,
+    /// Where that record is written so a restart keeps it
     store: Store,
 }
 
@@ -155,7 +160,7 @@ fn load_or_create_key(path: &Path) -> Result<SecretKey> {
 }
 
 impl Daemon {
-    pub async fn new(key_path: &Path, services: Services) -> Result<Arc<Self>> {
+    pub async fn new(key_path: &Path, services: Services, record: State) -> Result<Arc<Self>> {
         let secret_key = load_or_create_key(key_path)?;
 
         let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
@@ -185,6 +190,7 @@ impl Daemon {
             grants,
             tokens,
             services,
+            record: RwLock::new(record),
             store: Store::new(key_path),
         });
 
@@ -202,54 +208,54 @@ impl Daemon {
         self.endpoint.id().to_string()
     }
 
-    /// Everything a restart would otherwise forget.
-    async fn snapshot(&self) -> State {
-        State {
-            version: 0, // stamped by the store
-            grants: self
-                .grants
-                .read()
-                .await
-                .all()
-                .into_iter()
-                .map(|(port, to)| (port, to.to_string()))
-                .collect(),
-            services: self.services.snapshot(),
-            binds: self.peers.binds_snapshot(),
-        }
-    }
-
-    /// Write the current declarations out.
+    /// Edit the record and write it out, as one step.
     ///
-    /// Called from the control socket only. A failure is returned rather than
+    /// Only the control socket reaches this. A failure is returned rather than
     /// logged: the change did take effect in memory, but reporting success for
-    /// something that will vanish at the next restart is precisely the bug this
-    /// file exists to close.
-    async fn persist(&self) -> Result<()> {
-        self.store.save(&self.snapshot().await)
+    /// something that will vanish at the next restart is precisely the bug the
+    /// state file exists to close.
+    ///
+    /// Everything a request changes about the record goes through here, so
+    /// "what is remembered" is a short list of call sites rather than a
+    /// property of whatever the live tables happen to hold.
+    async fn remember(&self, edit: impl FnOnce(&mut State)) -> Result<()> {
+        let mut record = self.record.write().await;
+        edit(&mut record);
+        self.store.save(&record)
     }
 
-    /// Restore what a previous run was told. Applied before any startup
-    /// declaration, so `--service` and `-e` remain an overlay for this run.
-    async fn restore(&self, state: State) -> Result<()> {
-        for (port, spec) in state.services {
+    /// Apply the restored record to the live tables. Runs before any startup
+    /// declaration, so `--service`, `-e` and `--bind` layer over it for this run
+    /// without joining it.
+    async fn apply_record(&self) -> Result<()> {
+        let record = self.record.read().await.clone();
+        if !record.is_empty() {
+            info!(
+                "restored {} grant(s), {} service(s), {} bind(s)",
+                record.grants.len(),
+                record.services.len(),
+                record.binds.len()
+            );
+        }
+        for (port, spec) in record.services {
             // A --service file already claimed this port: it is what the
             // operator just edited, so it wins over what an earlier run
-            // happened to be told.
+            // happened to be told. The record keeps its own version, so
+            // dropping --service later brings that one back.
             if !self.services.contains(port) {
                 self.services.register(port, spec)?;
             }
         }
         {
             let mut grants = self.grants.write().await;
-            for (port, key) in &state.grants {
+            for (port, key) in &record.grants {
                 match parse_key(key) {
                     Ok(id) => grants.add(*port, id),
                     Err(e) => warn!("dropping unreadable grant for port {port}: {e}"),
                 }
             }
         }
-        for (port, local) in state.binds {
+        for (port, local) in record.binds {
             self.peers.set_bind(port, Some(local)).await;
         }
         Ok(())
@@ -368,17 +374,23 @@ impl Daemon {
             }
 
             Request::RemovePeer { ticket, dry_run } => {
-                match parse_key(&ticket) {
+                // Recorded under the key's own spelling, not the one that was
+                // typed, so an uppercase ticket still revokes what a lowercase
+                // one granted.
+                let id = match parse_key(&ticket) {
+                    Ok(id) => id.to_string(),
                     Err(e) => return Response::error(e),
-                    Ok(id) if dry_run => {
-                        return Response::done(true, format!("disconnect from peer {id}"))
-                    }
-                    Ok(_) => {}
+                };
+                if dry_run {
+                    return Response::done(true, format!("disconnect from peer {id}"));
                 }
                 match self.peers.remove_peer(&ticket).await {
-                    // remove_peer revokes that peer's grants, so the file has
-                    // to follow or a restart would hand them back.
-                    Ok(()) => match self.persist().await {
+                    // remove_peer revokes that peer's grants, so the record has
+                    // to follow or a restart would hand them back. A runtime
+                    // eviction deliberately does not come through here: it did
+                    // not mean "forget this peer", so the record keeps its
+                    // grants and a restart restores them.
+                    Ok(()) => match self.remember(|r| r.revoke_grantee(&id)).await {
                         Ok(()) => Response::done(false, format!("removed peer {ticket}")),
                         Err(e) => Response::error(e),
                     },
@@ -432,13 +444,17 @@ impl Daemon {
                     return Response::done(true, detail);
                 }
 
-                if let Some(spec) = backend {
-                    if let Err(e) = self.services.register(port, spec) {
+                if let Some(spec) = &backend {
+                    if let Err(e) = self.services.register(port, spec.clone()) {
                         return Response::error(e);
                     }
                 }
+                let keys: Vec<String> = grantees.iter().map(EndpointId::to_string).collect();
                 match self.expose(port, &grantees).await {
-                    Ok(()) => match self.persist().await {
+                    Ok(()) => match self
+                        .remember(|r| r.grant(port, &keys, backend.as_ref()))
+                        .await
+                    {
                         Ok(()) => Response::done(false, detail),
                         Err(e) => Response::error(e),
                     },
@@ -458,8 +474,9 @@ impl Daemon {
                 if dry_run {
                     return Response::done(true, detail);
                 }
+                let key = grantee.map(|g| g.to_string());
                 match self.unexpose(port, grantee).await {
-                    Ok(()) => match self.persist().await {
+                    Ok(()) => match self.remember(|r| r.revoke(port, key.as_deref())).await {
                         Ok(()) => Response::done(false, detail),
                         Err(e) => Response::error(e),
                     },
@@ -481,7 +498,7 @@ impl Daemon {
                     return Response::done(true, detail);
                 }
                 self.peers.set_bind(port, local).await;
-                match self.persist().await {
+                match self.remember(|r| r.remap(port, local)).await {
                     Ok(()) => Response::done(false, detail),
                     Err(e) => Response::error(e),
                 }
@@ -571,20 +588,12 @@ pub async fn run(socket_path: &Path, opts: Options) -> Result<()> {
     // Read before the endpoint is built, so a file this build cannot understand
     // stops the daemon rather than being half-applied and written back.
     let restored = Store::new(&key_path).load()?;
-    let daemon = Daemon::new(&key_path, services).await?;
+    let daemon = Daemon::new(&key_path, services, restored).await?;
 
     // What a previous run was told, then this run's declarations over the top.
     // A --service file already applied above keeps its port; everything else
     // comes back exactly as it was left.
-    if !restored.is_empty() {
-        info!(
-            "restored {} grant(s), {} service(s), {} bind(s)",
-            restored.grants.len(),
-            restored.services.len(),
-            restored.binds.len()
-        );
-        daemon.restore(restored).await?;
-    }
+    daemon.apply_record().await?;
 
     for (remote, local) in binds {
         daemon.peers.set_bind(remote, Some(local)).await;
