@@ -30,7 +30,7 @@ Diffing it between releases is the cheapest way to catch a breaking change.
 |------|---------|---------------|
 | 0 | Success | Includes a successful `--dry-run` |
 | 1 | Internal error | A bug, or an unclassified failure |
-| 2 | Invalid arguments or request | Bad flag, malformed peer key, invalid route table |
+| 2 | Invalid arguments or request | Bad flag, malformed peer key, invalid route table, a `--socket` path that cannot hold a socket |
 | 3 | Not found | Peer unreachable, unknown ticket |
 | 4 | Denied | Refused on authorization grounds |
 | 5 | Conflict | Peer already added, two services claiming one port |
@@ -110,7 +110,7 @@ CLI flag > environment variable > built-in default.
 | `IG_SOCKET` | `--socket` | `/tmp/ig.sock` |
 | `IG_FORMAT` | `--format` | `text` |
 | `IG_QUIET` | `--quiet` | off |
-| `RUST_LOG` | | `ig=info` (`ig=warn` under `--quiet`) |
+| `RUST_LOG` | | `ig=info` (`ig=warn` under `--quiet`). Wins where it names `ig`, or sets a bare level; a directive for another crate leaves ig's own default in place |
 | `GH_TOKEN`, `GITHUB_TOKEN` | | `upgrade` only; falls back to `gh auth token` |
 
 The daemon's secret key lives at `$XDG_STATE_HOME/ig/key`, falling back to
