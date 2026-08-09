@@ -29,6 +29,13 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04 # older glibc than ubuntu-latest, so the binary
                              # runs on distros the runner has moved past
+          # Built on an arm64 runner rather than cross-compiled from x86_64.
+          # aws-lc-sys is the reason: cross-building it means a target C
+          # toolchain and telling cmake about it, which is the yak the Intel Mac
+          # below already documents. A native host needs none of that. Free for
+          # public repositories, and 22.04 here for the same glibc reason.
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
             os: macos-14
           # Built on the arm64 Mac rather than a macos-13 runner, which no
@@ -80,9 +87,10 @@ jobs:
           out=$(file "target/${{ matrix.target }}/release/ig")
           echo "$out"
           case "${{ matrix.target }}" in
-            x86_64-apple-darwin)      want="x86_64" ;;
-            aarch64-apple-darwin)     want="arm64" ;;
-            x86_64-unknown-linux-gnu) want="x86-64" ;;
+            x86_64-apple-darwin)       want="x86_64" ;;
+            aarch64-apple-darwin)      want="arm64" ;;
+            x86_64-unknown-linux-gnu)  want="x86-64" ;;
+            aarch64-unknown-linux-gnu) want="aarch64" ;;
             *) echo "no architecture expectation for ${{ matrix.target }}" >&2; exit 1 ;;
           esac
           if ! grep -q "$want" <<<"$out"; then

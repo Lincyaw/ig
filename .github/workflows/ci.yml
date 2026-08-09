@@ -35,3 +35,44 @@ jobs:
 
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+
+  # install.sh is the first thing anyone runs and the one piece of this
+  # repository that is not compiled, so nothing else would notice it breaking.
+  # It installs the latest release rather than this commit -- which is the point:
+  # it is the path a new user takes, and it is checked from the working tree, so
+  # a change that breaks it fails here instead of on someone's machine.
+  install-script:
+    name: install.sh (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS is not redundant: it has no sha256sum, so it is the only place
+        # the shasum branch runs at all.
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint
+        run: |
+          # Under dash, because piping into `sh` on Debian and Ubuntu is dash and
+          # bash would accept things it rejects.
+          if command -v dash >/dev/null; then dash -n install.sh; else sh -n install.sh; fi
+          if command -v shellcheck >/dev/null; then shellcheck -s sh install.sh; fi
+
+      - name: Install the latest release
+        run: |
+          sh ./install.sh
+          "$HOME/.local/bin/ig" --version
+
+      - name: A version that does not exist must fail, not install something
+        run: |
+          if IG_VERSION=v0.0.0-nope sh ./install.sh; then
+            echo "install.sh reported success for a tag that does not exist" >&2
+            exit 1
+          fi
+
+      - name: IG_INSTALL_DIR is honoured
+        run: |
+          IG_INSTALL_DIR="$RUNNER_TEMP/elsewhere" sh ./install.sh
+          "$RUNNER_TEMP/elsewhere/ig" --version
