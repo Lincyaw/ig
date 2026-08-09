@@ -1937,6 +1937,7 @@ dependencies = [
  "iroh",
  "iroh-blobs",
  "libc",
+ "n0-future",
  "pingora-core",
  "pingora-http",
  "pingora-proxy",

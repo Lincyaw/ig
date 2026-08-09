@@ -50,6 +50,7 @@ libc = "0.2"
 # addressing, and the BlobTicket format other iroh tools already parse. 0.99 is
 # the release that pairs with iroh 0.97.
 iroh-blobs = "0.99"
+n0-future = "0.3"
 
 [profile.release]
 lto = true

@@ -125,7 +125,10 @@ pub enum Command {
         /// Replace the destination if it already exists
         #[arg(long)]
         force: bool,
-        /// Report what would be fetched, and write nothing
+        /// Report what would be fetched, and write nothing. The file is still
+        /// transferred: its name travels with the data, so there is nothing to
+        /// report until it arrives. What arrives is kept, so a real run
+        /// afterwards resumes rather than fetching it twice.
         #[arg(long)]
         dry_run: bool,
     },

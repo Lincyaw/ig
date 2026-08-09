@@ -32,8 +32,11 @@ use crate::protocol::{ErrorKind, Failure};
 use crate::Format;
 use anyhow::{Context, Result};
 use iroh::{protocol::Router, Endpoint, EndpointAddr, SecretKey};
+use n0_future::StreamExt;
+
 use iroh_blobs::{
     api::blobs::{AddPathOptions, ExportOptions},
+    api::downloader::DownloadProgressItem,
     api::proto::{ExportMode, ImportMode},
     format::collection::Collection,
     store::fs::FsStore,
@@ -42,6 +45,35 @@ use iroh_blobs::{
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
+
+/// How long to wait for the store's directory before deciding someone else has
+/// it. Short: taking the lock is local and instant unless another process holds
+/// it, and if one does, waiting will not help.
+const STORE_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How many times to try the fetch before giving up.
+///
+/// A first attempt can fail outright against a sender that is up and serving --
+/// a dial that loses its race, a path that does not come together -- and the
+/// answer to that should not be an error message telling someone to run the
+/// same command again. It is only safe to retry like this because the store
+/// persists across attempts: each one resumes from what the last one got, so
+/// three attempts cost one transfer rather than three.
+const ATTEMPTS: u32 = 3;
+
+/// How long to wait before trying again, doubled each time.
+const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long to allow with no sign of progress before giving up on a fetch.
+///
+/// A whole-download timeout would be wrong: a large file legitimately takes as
+/// long as it takes, and cutting it off at some number of minutes would fail the
+/// transfers that need patience most. What is not legitimate is silence -- no
+/// bytes, no provider attempt, nothing -- which means the sender is gone, or was
+/// never reachable, or the offer has been stopped. `ig send` serves only while it
+/// runs, so a ticket that has outlived its process is the ordinary case, and it
+/// has to arrive as an error rather than a command that never returns.
+const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long to wait for a relay before publishing a ticket without one.
 ///
@@ -122,6 +154,39 @@ async fn wait_for_relay(endpoint: &Endpoint, warn: bool) {
     }
 }
 
+/// What to add to a failure when part of the file is already on disk.
+///
+/// On a slow link the difference between starting again and carrying on is the
+/// difference between finishing and not, and nobody is going to guess that a
+/// dotted directory they were never told about is why a retry is cheap. Empty
+/// when nothing arrived, because then there is nothing to come back to.
+fn resume_hint(received: u64) -> String {
+    if received == 0 {
+        String::new()
+    } else {
+        format!(
+            "\n  {} is already here; running the same ticket again resumes from there.",
+            human(received)
+        )
+    }
+}
+
+/// The directory a received file will land in: what `--out` names if that is a
+/// directory, the parent of it if it names a file, and here if it names nothing.
+/// Kept next to `destination`, which answers the other half of the same
+/// question, so the two cannot drift into disagreeing about where a file goes.
+fn anchor_dir(out: Option<&Path>) -> PathBuf {
+    match out {
+        None => PathBuf::from("."),
+        Some(p) if p.is_dir() => p.to_path_buf(),
+        Some(p) => p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf(),
+    }
+}
+
 /// A directory that removes itself.
 ///
 /// The store needs somewhere to keep its index and the BLAKE3 outboards. Neither
@@ -129,20 +194,6 @@ async fn wait_for_relay(endpoint: &Endpoint, warn: bool) {
 struct Scratch(PathBuf);
 
 impl Scratch {
-    /// Beside `near`, when a rename between the two has to work: `TryReference`
-    /// moves the finished blob to its destination, and a move across filesystems
-    /// is a copy, silently. The state file is written the same way and for the
-    /// same reason.
-    fn beside(near: &Path) -> Result<Self> {
-        let parent = near.parent().filter(|p| !p.as_os_str().is_empty());
-        let dir = parent
-            .unwrap_or(Path::new("."))
-            .join(format!(".ig-recv-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
-        Ok(Scratch(dir))
-    }
-
     /// Anywhere will do: the sender's store holds only an index and an outboard,
     /// because the file itself is referenced where it already is.
     fn anywhere() -> Result<Self> {
@@ -315,35 +366,88 @@ pub async fn recv(
     })?;
 
     let endpoint = ephemeral_endpoint().await?;
-    // Beside the destination, so the export below is a rename and not a second
-    // full write of the file. The name is not known until the collection
-    // arrives, so the directory decides where, and `destination` decides what.
-    let anchor = out.unwrap_or(Path::new("."));
-    let scratch = Scratch::beside(&anchor.join("x"))?;
-    let store = FsStore::load(scratch.path())
-        .await
-        .context("failed to open a local store")?;
-    let downloader = store.downloader(&endpoint);
 
-    if !quiet && format == Format::Text {
-        eprintln!("fetching {}", ticket.hash());
+    // The directory the file will land in. Worked out before anything is
+    // transferred, and checked: discovering that the destination does not exist
+    // after moving a gigabyte and a half into a temporary beside it is a poor
+    // way to find out.
+    let anchor = anchor_dir(out);
+    if !anchor.is_dir() {
+        return Err(Failure::new(
+            ErrorKind::NotFound,
+            format!("{} is not a directory", anchor.display()),
+        )
+        .into());
     }
 
-    // One call covers dialling, holepunching, the transfer and its verification:
-    // every chunk is checked against the BLAKE3 tree as it arrives, so a
-    // download that finishes is a download that is right.
-    downloader
-        .download(ticket.hash_and_format(), Some(ticket.addr().id))
-        .await
-        .map_err(|e| {
-            Failure::new(
-                ErrorKind::NotFound,
+    // Named after what is being fetched rather than after this process, and
+    // deliberately left behind on failure. That is the whole of resume: the
+    // store keeps the verified ranges and their outboard, `download` asks only
+    // for what is missing, so running the same ticket again continues from where
+    // it stopped instead of pulling the file twice. Naming it by pid, which is
+    // what this did first, made the outboard unreachable and every interruption
+    // a restart -- on a slow link, the difference between finishing and not.
+    //
+    // It sits beside the destination so the export at the end is a rename
+    // rather than a second full write, which a different filesystem would
+    // silently turn it into.
+    let scratch = anchor.join(format!(".ig-recv-{}", &ticket.hash().to_string()[..16]));
+    let resuming = scratch.is_dir();
+    std::fs::create_dir_all(&scratch)
+        .with_context(|| format!("failed to create {}", scratch.display()))?;
+
+    // Said before the store is opened, not after. Opening it takes the lock on
+    // that directory, and a second `ig recv` for the same ticket waits for the
+    // first to let go -- so a message printed afterwards is a message nobody
+    // sees while wondering why nothing is happening.
+    if !quiet && format == Format::Text {
+        if resuming {
+            eprintln!("resuming {}", ticket.hash());
+        } else {
+            eprintln!("fetching {}", ticket.hash());
+        }
+    }
+
+    // Bounded, because that wait is otherwise indefinite and silent. Two
+    // receivers of one ticket in one directory is a thing people do -- it is
+    // what "is it stuck? let me try again in another terminal" looks like -- and
+    // the answer has to name the reason rather than hang.
+    let store = match tokio::time::timeout(STORE_OPEN_TIMEOUT, FsStore::load(&scratch)).await {
+        Ok(store) => store.context("failed to open a local store")?,
+        Err(_) => {
+            return Err(Failure::new(
+                ErrorKind::Conflict,
                 format!(
-                    "could not fetch it: {e}. \
-                     The sender may have stopped -- `ig send` serves only while it runs."
+                    "could not get at {} after {}s. Another `ig recv` is probably \
+                     fetching this same ticket into the same place; let that one finish.",
+                    scratch.display(),
+                    STORE_OPEN_TIMEOUT.as_secs()
                 ),
             )
-        })?;
+            .into())
+        }
+    };
+    let downloader = store.downloader(&endpoint);
+
+    let show = !quiet && format == Format::Text;
+    let mut backoff = RETRY_BACKOFF;
+    for attempt in 1..=ATTEMPTS {
+        match fetch_once(&downloader, &ticket, show).await {
+            Ok(()) => break,
+            Err(e) if attempt < ATTEMPTS => {
+                if show {
+                    eprintln!("  {e:#}");
+                    eprintln!(
+                        "  attempt {attempt} of {ATTEMPTS} failed, trying again in {}s",
+                        backoff.as_secs()
+                    );
+                }
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 
     let collection = Collection::load(ticket.hash(), store.as_ref())
         .await
@@ -387,10 +491,116 @@ pub async fn recv(
         .await
         .with_context(|| format!("failed to write {}", dest.display()))?;
 
-    // Before reporting, so a caller that lists the directory afterwards does not
-    // find the scratch directory still sitting in it.
-    drop(scratch);
+    // Only now, with the file in place, is the partial data worth nothing. Shut
+    // the store down first so nothing is still writing into what is being
+    // removed, and report before checking the result of the removal: a scratch
+    // directory that outlives a successful fetch is untidy, not a failure.
+    let _ = store.shutdown().await;
+    if let Err(e) = std::fs::remove_dir_all(&scratch) {
+        tracing::debug!("left {} behind: {e}", scratch.display());
+    }
     report_recv(format, false, &dest)
+}
+
+/// One attempt at the transfer: dial, fetch, verify, and say how it is going.
+///
+/// Every chunk is checked against the BLAKE3 tree as it arrives, so a fetch that
+/// finishes is a fetch that is right. Streamed rather than awaited as a single
+/// call so that a transfer getting nowhere can be told apart from one that is
+/// merely slow -- the first is a failure and the second needs patience, and they
+/// look identical from the outside.
+async fn fetch_once(
+    downloader: &iroh_blobs::api::downloader::Downloader,
+    ticket: &BlobTicket,
+    show: bool,
+) -> Result<()> {
+    // Streamed rather than awaited as one call, so a fetch that is getting
+    // nowhere can be told apart from one that is merely slow. Dialling,
+    // holepunching, transfer and verification all happen behind this; every
+    // chunk is checked against the BLAKE3 tree as it arrives, so a download that
+    // finishes is a download that is right.
+    let stalled = |received: u64| {
+        Failure::new(
+            ErrorKind::NotFound,
+            format!(
+                "nothing arrived for {}s, so giving up. The sender may have stopped: \
+                 `ig send` serves only while it runs.{}",
+                STALL_TIMEOUT.as_secs(),
+                resume_hint(received)
+            ),
+        )
+    };
+    let mut progress = downloader
+        .download(ticket.hash_and_format(), Some(ticket.addr().id))
+        .stream()
+        .await
+        .map_err(|e| {
+            Failure::new(
+                ErrorKind::NotFound,
+                format!("could not start the fetch: {e}"),
+            )
+        })?;
+
+    let mut received = 0u64;
+    // Timed from the last *payload*, not from the last event of any kind.
+    // Resetting on every event looks equivalent and is not: a fetch that cannot
+    // succeed emits provider attempts and provider failures indefinitely, and
+    // treating those as signs of life let the clock be pushed back forever. What
+    // that bought was the exact hang this timeout exists to prevent, only now
+    // with reassuring activity behind it.
+    let mut last_payload = std::time::Instant::now();
+    loop {
+        let left = STALL_TIMEOUT.saturating_sub(last_payload.elapsed());
+        if left.is_zero() {
+            if show {
+                eprintln!();
+            }
+            return Err(stalled(received).into());
+        }
+        match tokio::time::timeout(left, progress.next()).await {
+            // The stream ending is how a finished download says so.
+            Ok(None) => break,
+            Ok(Some(DownloadProgressItem::Progress(bytes))) => {
+                received = bytes;
+                last_payload = std::time::Instant::now();
+                if show {
+                    // One line, rewritten, so a long transfer does not scroll
+                    // the terminal away. stderr, because progress is not a
+                    // result.
+                    eprint!("\r  {} received", human(bytes));
+                }
+            }
+            Ok(Some(DownloadProgressItem::Error(e))) => {
+                if show {
+                    eprintln!();
+                }
+                return Err(Failure::new(
+                    ErrorKind::NotFound,
+                    format!("the fetch failed: {e}{}", resume_hint(received)),
+                )
+                .into());
+            }
+            Ok(Some(DownloadProgressItem::DownloadError)) => {
+                if show {
+                    eprintln!();
+                }
+                return Err(stalled(received).into());
+            }
+            // Trying a provider, having one refuse, finishing a part: worth
+            // nothing to the clock, which only moves for bytes that arrived.
+            Ok(Some(_)) => {}
+            Err(_) => {
+                if show {
+                    eprintln!();
+                }
+                return Err(stalled(received).into());
+            }
+        }
+    }
+    if show {
+        eprintln!();
+    }
+    Ok(())
 }
 
 fn report_recv(format: Format, dry_run: bool, dest: &Path) -> Result<i32> {
@@ -619,12 +829,49 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_says_what_is_already_here() {
+        // Nothing arrived, so there is nothing to come back to and nothing to say.
+        assert_eq!(resume_hint(0), "");
+
+        let hint = resume_hint(35 * 1024 * 1024);
+        assert!(hint.contains("35.0 MiB"), "{hint}");
+        assert!(hint.contains("resumes"), "{hint}");
+        // Appended to a message, so it must start its own line rather than run
+        // on from the end of the sentence before it.
+        assert!(hint.starts_with('\n'), "{hint:?}");
+    }
+
+    #[test]
     fn sizes_read_the_way_a_person_expects() {
         assert_eq!(human(0), "0 B");
         assert_eq!(human(999), "999 B");
         assert_eq!(human(1024), "1.0 KiB");
         assert_eq!(human(1536), "1.5 KiB");
         assert_eq!(human(5 * 1024 * 1024), "5.0 MiB");
+    }
+
+    /// Where the scratch directory goes, which has to be the same filesystem as
+    /// the file or the export stops being a rename. Getting this wrong with a
+    /// `--out` that names a file used to mean creating a *directory* at the
+    /// path the user wanted the file at.
+    #[test]
+    fn the_scratch_directory_lands_beside_the_file() {
+        let dir = std::env::temp_dir();
+        // A directory: the file goes inside it, so the scratch does too.
+        assert_eq!(anchor_dir(Some(&dir)), dir);
+        // A file inside a directory: the scratch belongs in the directory, not
+        // in a directory named after the file.
+        assert_eq!(anchor_dir(Some(&dir.join("out.bin"))), dir);
+        // A bare filename, and nothing at all, are both here.
+        assert_eq!(anchor_dir(Some(Path::new("out.bin"))), PathBuf::from("."));
+        assert_eq!(anchor_dir(None), PathBuf::from("."));
+
+        // And it agrees with where the file itself will go.
+        let dest = destination(Some(&dir.join("out.bin")), "ignored").unwrap();
+        assert_eq!(
+            dest.parent(),
+            Some(anchor_dir(Some(&dir.join("out.bin"))).as_path())
+        );
     }
 
     #[test]
