@@ -8,20 +8,30 @@ handles discovery, NAT traversal, and relay fallback.
 
 ## Install
 
-Tagging `v*` attaches one binary per platform to a GitHub release. Nothing to
-install first, and no account needed:
+```sh
+curl -fsSL https://raw.githubusercontent.com/Lincyaw/ig/main/install.sh | sh
+```
+
+That picks the binary for your platform, checks it against the release's
+`SHA256SUMS`, and puts it in `~/.local/bin`. No account, and nothing to install
+first. `IG_VERSION=v0.5.0` pins a version, `IG_INSTALL_DIR` puts it elsewhere.
+
+If you would rather not pipe a script into a shell — reasonable — read it first
+(`curl -fsSL .../install.sh | less`), or do it by hand:
 
 ```sh
 base=https://github.com/Lincyaw/ig/releases/latest/download
-curl -fsSLO $base/ig-x86_64-unknown-linux-gnu
+curl -fsSLO $base/ig-x86_64-unknown-linux-gnu   # or ig-aarch64-apple-darwin
 curl -fsSLO $base/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS      # shasum -a 256 -c on macOS
+sha256sum --ignore-missing -c SHA256SUMS         # shasum -a 256 -c on macOS
 install -m 755 ig-x86_64-unknown-linux-gnu ~/.local/bin/ig
 ```
 
-Swap in `ig-aarch64-apple-darwin` (Apple Silicon) or `ig-x86_64-apple-darwin`
-(Intel Mac). Keep the asset's own name until after the checksum: `SHA256SUMS`
-lists it under that name, so renaming first leaves nothing for it to check.
+Keep the asset's published name until after the checksum: `SHA256SUMS` lists it
+under that name, so renaming first leaves nothing to check.
+
+Builds exist for x86_64 Linux and both Macs. On anything else — ARM Linux
+included, for now — build it: `cargo install --git https://github.com/Lincyaw/ig`.
 
 `ig upgrade` replaces the binary later, and needs no account either.
 
