@@ -57,6 +57,8 @@ contract. `IG_FORMAT=json` sets it for a whole session.
 | `port ls` | `{"exposed": [...], "grants": [...]}` |
 | `autostart status` | `{"supervisor", "unit", "installed", "running"}` |
 | `upgrade` | the action shape, plus `"current"`, `"latest"`, `"upgraded"` |
+| `send` | the action shape, plus `"ticket"`, `"name"`, `"len"`, `"hash"` |
+| `recv` | the action shape, plus `"path"` |
 | any action | `{"ok": true, "dry_run": <bool>, "detail": "<summary>"}` |
 | any failure | `{"ok": false, "error": {"kind": "...", "message": "..."}}` |
 

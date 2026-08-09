@@ -302,6 +302,9 @@ ig port unexpose <port> [--to <key>]
 ig port ls                       Exposed ports and what serves each
 ig port bind <port> --local <p>  Land a peer's port elsewhere
 
+ig send <file>                   Offer one file; prints a ticket, serves until ^C
+ig recv <ticket> [-o <path>]     Fetch the file a ticket names
+
 ig autostart install [-- <daemon args>]   Supervise it (systemd / launchd)
 ig autostart uninstall | restart | status
 ig upgrade                       Replace this binary with the latest release
@@ -311,6 +314,12 @@ ig completion <shell>
 
 Global on every command: `--socket` (`IG_SOCKET`), `--format` (`IG_FORMAT`),
 `--quiet` (`IG_QUIET`), `--no-input`, and `--dry-run` on mutating ones.
+
+`send` and `recv` are the one part of this that is not default-deny, and they do
+not touch the daemon at all: each is a foreground process with its own throwaway
+identity, and the ticket is the authorization -- whoever holds it gets the file,
+for as long as `ig send` runs. Use them for handing someone a file without
+enrolling their machine; use a granted port for anything standing.
 
 State lives at `$XDG_STATE_HOME/ig/key` (default `~/.local/state/ig/key`), with
 pins beside it as `<key>.peers.json`. The key is the machine's identity: keep it

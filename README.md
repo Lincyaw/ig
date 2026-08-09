@@ -22,6 +22,28 @@ Pick `ig-aarch64-apple-darwin` (Apple Silicon), `ig-x86_64-apple-darwin`
 
 Or build it: `cargo build --release`. There is no Windows build.
 
+## Send someone a file
+
+No daemon, no setup, nothing granted in advance. On one machine:
+
+```sh
+ig send report.pdf
+# blobabvzqa2pu5lmxupyd6x2kaukacraebj6adnx6xy...
+```
+
+On the other, with that ticket:
+
+```sh
+ig recv blobabvzqa2pu5lmxupyd6x2kaukacraebj6adnx6xy...
+```
+
+It keeps offering until you stop it. The transfer is
+[iroh-blobs](https://github.com/n0-computer/iroh-blobs): every chunk is verified
+against its BLAKE3 tree as it arrives, an interrupted fetch resumes, and neither
+side holds the file in memory. Note the ticket *is* the authorization — anyone
+who has it can fetch that one file, which is the opposite of how the ports below
+work, and the point of it.
+
 ## Quickstart
 
 The machine *inside* the network declares what is worth reaching:

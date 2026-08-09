@@ -46,6 +46,11 @@ ring = "0.17"
 rand = "0.9"
 libc = "0.2"
 
+# File transfer. BLAKE3 verified streaming, resume from an outboard, content
+# addressing, and the BlobTicket format other iroh tools already parse. 0.99 is
+# the release that pairs with iroh 0.97.
+iroh-blobs = "0.99"
+
 [profile.release]
 lto = true
 strip = true

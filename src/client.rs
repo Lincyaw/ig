@@ -113,7 +113,9 @@ fn build_request(command: Command) -> Result<Request> {
         Command::Daemon(_)
         | Command::Completion { .. }
         | Command::Autostart { .. }
-        | Command::Upgrade { .. } => {
+        | Command::Upgrade { .. }
+        | Command::Send { .. }
+        | Command::Recv { .. } => {
             unreachable!("handled before reaching the client")
         }
     })

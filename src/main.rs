@@ -15,6 +15,7 @@ mod protocol;
 mod schema;
 mod service;
 mod state;
+mod transfer;
 mod tunnel;
 mod upgrade;
 
@@ -101,6 +102,32 @@ pub enum Command {
     Autostart {
         #[command(subcommand)]
         cmd: AutostartCmd,
+    },
+
+    /// Offer one file to whoever holds the ticket this prints, and keep offering
+    /// until interrupted. Needs no daemon, and no peer set up in advance.
+    Send {
+        /// The file to offer
+        path: PathBuf,
+        /// Report what would be offered, and offer nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Fetch the file a ticket names
+    Recv {
+        /// The ticket `ig send` printed
+        ticket: String,
+        /// Where to put it: a directory to place it in, or the exact path to
+        /// write. Defaults to its own name, here.
+        #[arg(long, short, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Replace the destination if it already exists
+        #[arg(long)]
+        force: bool,
+        /// Report what would be fetched, and write nothing
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Replace this binary with the latest release
@@ -369,8 +396,30 @@ async fn run(cli: Cli) -> Result<i32> {
             .await?;
             Ok(0)
         }
-        // Neither of these talks to the daemon: one drives the platform's
-        // supervisor, the other drives GitHub.
+        // None of these talk to the daemon: one drives the platform's
+        // supervisor, one drives GitHub, and the two file commands are their own
+        // short-lived endpoint with their own identity.
+        Command::Send { path, dry_run } => {
+            init_logging(cli.quiet);
+            transfer::send(&path, dry_run, cli.format, cli.quiet).await
+        }
+        Command::Recv {
+            ticket,
+            out,
+            force,
+            dry_run,
+        } => {
+            init_logging(cli.quiet);
+            transfer::recv(
+                &ticket,
+                out.as_deref(),
+                force,
+                dry_run,
+                cli.format,
+                cli.quiet,
+            )
+            .await
+        }
         Command::Autostart { cmd } => match cmd {
             AutostartCmd::Install { args, dry_run } => {
                 autostart::install(&cli.socket, args, dry_run, cli.format)
