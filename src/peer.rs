@@ -380,9 +380,10 @@ impl PeerManager {
     ///
     /// Cross-peer port collisions are resolved here, atomically under the
     /// bind lock: if another peer already holds an announced port, probe
-    /// it -- a live holder wins (the announcer is booted entirely), a
-    /// stale one is fully evicted and the announcer's bind proceeds in
-    /// the same pass.
+    /// it -- a live holder wins and the announcer is dropped for now, a
+    /// stale one is dropped instead and the announcer's bind proceeds in
+    /// the same pass. Either way both stay authorized; only the connection
+    /// and its listeners go.
     async fn update_peer_ports(self: &Arc<Self>, peer: &Arc<Peer>, new_ports: Vec<u16>) {
         let _guard = self.bind_lock.lock().await;
 
@@ -404,7 +405,9 @@ impl PeerManager {
             if let Some(holder) = self.find_holder(self.local_for(port), &peer.endpoint_id) {
                 if Self::probe_peer(&holder).await {
                     // Realistic cause: our own launcher double-issued the
-                    // port number. Be loud; boot the announcer entirely.
+                    // port number. Be loud, and drop the announcer's
+                    // connection -- it stays enrolled, so fixing the number
+                    // is all it takes to get back in.
                     error!(
                         "rejected incoming peer {}: port {} already held by connected peer {} (\"{}\")",
                         peer.endpoint_id,
@@ -412,7 +415,7 @@ impl PeerManager {
                         holder.endpoint_id,
                         holder.label.as_deref().unwrap_or("-")
                     );
-                    self.evict(&peer.endpoint_id, "port collision").await;
+                    self.disconnect(&peer.endpoint_id, "port collision").await;
                     return;
                 }
                 warn!(
@@ -422,7 +425,7 @@ impl PeerManager {
                     port,
                     peer.endpoint_id
                 );
-                self.evict(&holder.endpoint_id, "stale, port reclaimed")
+                self.disconnect(&holder.endpoint_id, "stale, port reclaimed")
                     .await;
             }
 
@@ -559,22 +562,47 @@ impl PeerManager {
         }
     }
 
-    /// Fully evict a peer: close its connection, release every binding it
-    /// holds (waiting for the listeners to drop), clear grants naming it,
-    /// and delete its pin. Callers hold the bind lock where it matters.
-    async fn evict(&self, endpoint_id: &EndpointId, reason: &str) {
+    /// Take a peer out of service for this run: close its connection and
+    /// release every binding it holds, waiting for the listeners to drop.
+    ///
+    /// Its authorization is untouched -- the pin stays, the grants naming it
+    /// stay, and it stays known here, so it is admitted when it comes back. A
+    /// port collision or a missed probe is a transient condition, not a
+    /// decision to un-enroll a workload: deleting the pin would mean a workload
+    /// that once collided on a port number can never reconnect without a fresh
+    /// enrollment token, which is a permanent answer to a temporary problem.
+    ///
+    /// Callers hold the bind lock where it matters.
+    async fn disconnect(&self, endpoint_id: &EndpointId, reason: &str) {
+        let Some(peer) = self.peers.get(endpoint_id).map(|e| e.value().clone()) else {
+            return;
+        };
+
+        if let Some(conn) = peer.connection.write().await.take() {
+            conn.close(0u32.into(), reason.as_bytes());
+        }
+
+        let ports: Vec<u16> = peer.bindings.iter().map(|e| *e.key()).collect();
+        for port in ports {
+            Self::release_binding(&peer, port).await;
+        }
+        // It will announce again when it reconnects, and until then it is
+        // offering nothing we can reach.
+        peer.exposed_ports.write().await.clear();
+
+        info!("disconnected peer {} ({})", endpoint_id, reason);
+    }
+
+    /// Forget a peer: everything `disconnect` does, plus the things that make it
+    /// a peer at all -- its entry here, its connection loop, the grants naming
+    /// it, and the pin that authorized it. This is `peer rm`, and nothing else
+    /// should reach it.
+    async fn forget(&self, endpoint_id: &EndpointId) {
+        self.disconnect(endpoint_id, "removed").await;
+
         if let Some((_, peer)) = self.peers.remove(endpoint_id) {
             peer.removed.store(true, Ordering::Relaxed);
             peer.conn_notify.notify_one();
-
-            if let Some(conn) = peer.connection.write().await.take() {
-                conn.close(0u32.into(), reason.as_bytes());
-            }
-
-            let ports: Vec<u16> = peer.bindings.iter().map(|e| *e.key()).collect();
-            for port in ports {
-                Self::release_binding(&peer, port).await;
-            }
         }
 
         self.grants.write().await.revoke_grantee(endpoint_id);
@@ -582,19 +610,24 @@ impl PeerManager {
             warn!("failed to remove pin for {}: {}", endpoint_id, e);
         }
 
-        info!("evicted peer {} ({})", endpoint_id, reason);
+        info!("removed peer {}", endpoint_id);
     }
 
     /// Remove a peer by ticket
     pub async fn remove_peer(&self, ticket: &str) -> Result<()> {
-        let endpoint_id: EndpointId = ticket.parse().context("invalid ticket")?;
+        let endpoint_id: EndpointId = ticket
+            .parse()
+            .map_err(|e| Failure::new(ErrorKind::Invalid, format!("invalid ticket: {e}")))?;
 
         if !self.peers.contains_key(&endpoint_id) {
-            return Err(anyhow!("peer not found"));
+            // Classified, or it would reach the caller as exit 1 -- an internal
+            // error -- for the entirely ordinary case of naming a peer that is
+            // not there.
+            return Err(Failure::new(ErrorKind::NotFound, "peer not found").into());
         }
 
         let _guard = self.bind_lock.lock().await;
-        self.evict(&endpoint_id, "removed").await;
+        self.forget(&endpoint_id).await;
         Ok(())
     }
 
@@ -669,7 +702,7 @@ impl PeerManager {
         };
 
         // Refuse before pinning if an announced port is held by a live
-        // peer. (A stale holder is not evicted here; update_peer_ports
+        // peer. (A stale holder is not dropped here; update_peer_ports
         // below handles it under the bind lock in this same pass.)
         if let Some(ports) = &early_ports {
             for &port in ports {
