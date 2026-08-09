@@ -64,11 +64,20 @@ pub struct Pin {
 /// Pinned peers, persisted as JSON next to the daemon key
 pub struct Pins {
     path: PathBuf,
+    /// Held across each read-modify-write below. The file is the only copy, and
+    /// enrollments are handled one task per incoming connection, so without
+    /// this two peers arriving together each write back what they read and one
+    /// of the two pins is lost -- that workload is then unauthorized at the next
+    /// restart, having been told it was enrolled.
+    writing: Mutex<()>,
 }
 
 impl Pins {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            writing: Mutex::new(()),
+        }
     }
 
     pub fn load(&self) -> Result<Vec<Pin>> {
@@ -82,6 +91,7 @@ impl Pins {
     }
 
     pub fn add(&self, key: &str, label: &str) -> Result<()> {
+        let _writing = self.writing.lock().unwrap();
         let mut pins = self.load()?;
         pins.retain(|p| p.key != key);
         pins.push(Pin {
@@ -92,6 +102,7 @@ impl Pins {
     }
 
     pub fn remove(&self, key: &str) -> Result<()> {
+        let _writing = self.writing.lock().unwrap();
         let mut pins = self.load()?;
         pins.retain(|p| p.key != key);
         self.save(&pins)
@@ -149,6 +160,28 @@ mod tests {
         pins.remove("k2").unwrap();
         assert_eq!(pins.load().unwrap().len(), 1);
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Enrollments arrive one task per connection, so two can land together.
+    /// Every one of them has to be in the file afterwards: a peer told it was
+    /// enrolled and then missing from the pins is a peer that cannot come back.
+    #[test]
+    fn pins_added_at_the_same_time_all_survive() {
+        let dir = std::env::temp_dir().join(format!("ig-pins-race-{}", std::process::id()));
+        let pins = std::sync::Arc::new(Pins::new(dir.join("peers.json")));
+
+        let writers: Vec<_> = (0..8)
+            .map(|n| {
+                let pins = pins.clone();
+                std::thread::spawn(move || pins.add(&format!("k{n}"), "label").unwrap())
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+
+        assert_eq!(pins.load().unwrap().len(), 8, "a concurrent pin was lost");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

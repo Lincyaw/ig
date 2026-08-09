@@ -63,14 +63,16 @@ pub async fn run(dry_run: bool, format: Format) -> Result<i32> {
     let release = latest(&client, token.as_deref()).await?;
     let latest_version = release.version().to_string();
 
-    if latest_version == CURRENT {
-        return report(
-            format,
-            dry_run,
-            &latest_version,
-            false,
-            &format!("already on {CURRENT}"),
-        );
+    if !is_newer(&latest_version, CURRENT) {
+        // Not just equality: a build ahead of the newest release -- anything
+        // installed from source -- would otherwise read "there is a different
+        // version" and quietly downgrade itself.
+        let detail = if latest_version == CURRENT {
+            format!("already on {CURRENT}")
+        } else {
+            format!("already on {CURRENT}; the latest release is {latest_version}")
+        };
+        return report(format, dry_run, &latest_version, false, &detail);
     }
 
     if dry_run {
@@ -129,6 +131,35 @@ fn report(
         ),
     }
     Ok(0)
+}
+
+/// Leading numeric components of a version, `1.2.3-rc1` -> `[1, 2, 3]`.
+/// Anything unparseable counts as 0, which is the conservative direction: an odd
+/// tag never looks newer than what is installed.
+fn parts(version: &str) -> Vec<u64> {
+    version
+        .split('-')
+        .next()
+        .unwrap_or(version)
+        .split('.')
+        .map(|p| p.parse().unwrap_or(0))
+        .collect()
+}
+
+/// Is `latest` a version to move onto from `current`? Compared component by
+/// component, because "0.10.0" is newer than "0.9.0" and sorts before it.
+fn is_newer(latest: &str, current: &str) -> bool {
+    let (latest, current) = (parts(latest), parts(current));
+    for i in 0..latest.len().max(current.len()) {
+        let (l, c) = (
+            latest.get(i).copied().unwrap_or(0),
+            current.get(i).copied().unwrap_or(0),
+        );
+        if l != c {
+            return l > c;
+        }
+    }
+    false
 }
 
 // ============================================================================
@@ -311,6 +342,23 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ig-other\n\
         // The dangerous bug here is treating "no line for me" as nothing to
         // check, which would let an unlisted asset install unverified.
         assert!(verify(b"anything", "", "ig-mine").is_err());
+    }
+
+    #[test]
+    fn only_a_higher_version_is_an_upgrade() {
+        assert!(is_newer("0.4.2", "0.4.1"));
+        assert!(is_newer("0.5.0", "0.4.9"));
+        // Component-wise, not lexicographic: "0.10.0" < "0.9.0" as strings.
+        assert!(is_newer("0.10.0", "0.9.0"));
+        assert!(is_newer("1.0", "0.9.9"));
+
+        assert!(!is_newer("0.4.1", "0.4.1"));
+        // The case string equality got wrong: a source build ahead of the last
+        // release must not be talked into installing it.
+        assert!(!is_newer("0.4.1", "0.5.0"));
+        assert!(!is_newer("0.9.0", "0.10.0"));
+        // A tag nobody can read is never newer.
+        assert!(!is_newer("nightly", "0.4.1"));
     }
 
     #[test]

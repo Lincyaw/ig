@@ -385,15 +385,74 @@ async fn run(cli: Cli) -> Result<i32> {
     }
 }
 
+/// Does this `RUST_LOG` already say something about our own logs?
+///
+/// A bare level (`RUST_LOG=debug`) sets the default for everything and so
+/// counts; a directive for another crate does not. Without this test, adding our
+/// own directive would replace whatever `RUST_LOG` said about `ig` -- same
+/// target, last one wins -- and the variable would look supported while doing
+/// nothing.
+fn covers_us(spec: &str) -> bool {
+    spec.split(',').filter(|d| !d.trim().is_empty()).any(|d| {
+        match d.split_once('=') {
+            Some((target, _)) => {
+                let target = target.trim();
+                target == "ig" || target.starts_with("ig::")
+            }
+            // No target: a bare level, which applies to us too.
+            None => true,
+        }
+    })
+}
+
 /// Colour only when a human is watching stderr. Piping the daemon's logs into
 /// a file should not fill it with escape codes.
 fn init_logging(quiet: bool) {
-    let directive = if quiet { "ig=warn" } else { "ig=info" };
-    let filter = tracing_subscriber::EnvFilter::from_default_env()
-        .add_directive(directive.parse().expect("static directive is valid"));
+    let ours = if quiet { "ig=warn" } else { "ig=info" };
+    // RUST_LOG wins where it speaks, and our default fills in the rest, so
+    // `RUST_LOG=iroh=debug` still gets ig's own lines.
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(spec) if !spec.trim().is_empty() => {
+            if covers_us(&spec) {
+                tracing_subscriber::EnvFilter::new(spec)
+            } else {
+                tracing_subscriber::EnvFilter::new(format!("{spec},{ours}"))
+            }
+        }
+        _ => tracing_subscriber::EnvFilter::new(ours),
+    };
     tracing_subscriber::fmt()
         .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bind_wants_two_ports() {
+        assert_eq!(parse_bind("5432:5433"), Ok((5432, 5433)));
+        assert!(parse_bind("5432").is_err());
+        assert!(parse_bind("5432:").is_err());
+        assert!(parse_bind("nope:5433").is_err());
+    }
+
+    #[test]
+    fn rust_log_is_honoured_where_it_speaks_for_us() {
+        // Ours would otherwise silently replace these.
+        assert!(covers_us("ig=debug"));
+        assert!(covers_us("ig::peer=trace"));
+        assert!(covers_us("debug"), "a bare level applies to ig too");
+        assert!(covers_us("iroh=debug,ig=warn"));
+
+        // Nothing here says anything about us, so our default still applies.
+        assert!(!covers_us("iroh=debug"));
+        assert!(!covers_us("iroh=debug,pingora=info"));
+        assert!(!covers_us(""));
+        // A crate whose name merely starts with "ig" is not us.
+        assert!(!covers_us("ignore=debug"));
+    }
 }
