@@ -221,11 +221,20 @@ pub struct DaemonArgs {
 
 #[derive(Subcommand)]
 pub enum PeerCmd {
-    /// Connect to a peer and start exchanging port announcements
+    /// Dial a peer and keep reconnecting
     Add {
         /// The peer's ticket, as printed by `ig id`
         ticket: String,
-        /// Validate without connecting
+        /// Read the one-time enrollment token to present from this file.
+        /// Prefer this over --enroll: an argv value is visible in the process
+        /// table and lands in shell history.
+        #[arg(long = "enroll-file", value_name = "PATH", conflicts_with = "enroll")]
+        enroll_file: Option<PathBuf>,
+        /// One-time enrollment token to present to the peer.
+        /// Leaks through argv; prefer --enroll-file.
+        #[arg(long, value_name = "TOKEN")]
+        enroll: Option<String>,
+        /// Validate without changing state
         #[arg(long)]
         dry_run: bool,
     },
@@ -326,7 +335,7 @@ fn parse_bind(arg: &str) -> Result<(u16, u16), String> {
 
 /// Read an enrollment token from a file, trimming the newline a shell redirect
 /// leaves behind.
-fn read_token(path: &std::path::Path) -> Result<String> {
+pub(crate) fn read_token(path: &std::path::Path) -> Result<String> {
     let token = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("cannot read enrollment token {}: {e}", path.display()))?;
     Ok(token.trim().to_string())

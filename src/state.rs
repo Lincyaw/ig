@@ -1,11 +1,12 @@
 //! What a running daemon was told, kept across restarts.
 //!
-//! Grants, the backend behind a port, and where a peer's port lands here were
-//! all memory only. A restart dropped every one of them without saying so,
-//! which is the worst shape a bug can take: `ig status` showed the port a
-//! moment earlier, and nothing reports that it is gone until something fails to
-//! connect. The workaround was to re-declare everything from the unit file,
-//! which quietly demotes a live control plane back into a config file.
+//! Dialed peers, grants, the backend behind a port, and where a peer's port
+//! lands here were all memory only. A restart dropped every one of them without
+//! saying so, which is the worst shape a bug can take: `ig status` showed the
+//! peer or port a moment earlier, and nothing reports that it is gone until
+//! something fails to connect. The workaround was to re-declare everything from
+//! the unit file, which quietly demotes a live control plane back into a config
+//! file.
 //!
 //! So the control socket writes what it is told. Only the control socket does:
 //! declarations passed to `ig daemon` are an overlay for that run, applied on
@@ -35,6 +36,11 @@ const VERSION: u32 = 1;
 pub struct State {
     #[serde(default)]
     pub version: u32,
+    /// Peers this daemon should actively dial and keep reconnected. Pinned
+    /// peers live in `<key>.peers.json`: a pin is authorization, while this is
+    /// intent to phone home to that peer.
+    #[serde(default)]
+    pub dial_peers: BTreeSet<String>,
     /// `(port, grantee)`, flat rather than keyed by port: one port can be
     /// granted to several peers, and a map would bury that. A set, so granting
     /// twice records once and the file has a stable order.
@@ -50,7 +56,15 @@ pub struct State {
 
 impl State {
     pub fn is_empty(&self) -> bool {
-        self.grants.is_empty() && self.services.is_empty() && self.binds.is_empty()
+        self.dial_peers.is_empty()
+            && self.grants.is_empty()
+            && self.services.is_empty()
+            && self.binds.is_empty()
+    }
+
+    /// Record that this daemon should actively dial `peer`.
+    pub fn dial_peer(&mut self, peer: &str) {
+        self.dial_peers.insert(peer.to_string());
     }
 
     /// Record a grant, and the backend it was declared with if any.
@@ -92,6 +106,12 @@ impl State {
                 self.services.remove(&port);
             }
         }
+    }
+
+    /// Forget every persistent declaration attached to `peer`, for `peer rm`.
+    pub fn forget_peer(&mut self, peer: &str) {
+        self.dial_peers.remove(peer);
+        self.revoke_grantee(peer);
     }
 
     /// Record where an announced port should land, or forget the remap.
@@ -259,6 +279,7 @@ mod tests {
     fn what_was_saved_comes_back() {
         let (_dir, store) = store();
         let mut state = State {
+            dial_peers: ["peer-a".into()].into(),
             grants: [(22, "abc".into()), (22, "def".into())].into(),
             ..State::default()
         };
@@ -269,10 +290,27 @@ mod tests {
         let back = store.load().unwrap();
 
         assert_eq!(back.grants, state.grants);
+        assert_eq!(back.dial_peers, state.dial_peers);
         assert_eq!(back.binds, state.binds);
         assert_eq!(back.services.len(), 1);
         // Stamped on save, so an older build meeting this file can tell.
         assert_eq!(back.version, VERSION);
+    }
+
+    #[test]
+    fn forgetting_a_peer_drops_its_dial_intent_and_its_grants() {
+        let mut state = State::default();
+        state.dial_peer("abc");
+        state.dial_peer("def");
+        state.grant(22, &["abc".into()], Some(&tcp("a:1")));
+        state.grant(80, &["abc".into(), "def".into()], Some(&tcp("b:1")));
+
+        state.forget_peer("abc");
+
+        assert_eq!(state.dial_peers, ["def".to_string()].into());
+        assert!(!state.services.contains_key(&22), "22 was abc's alone");
+        assert!(state.services.contains_key(&80), "80 is still def's");
+        assert_eq!(state.grants, [(80, "def".to_string())].into());
     }
 
     #[test]

@@ -78,8 +78,8 @@ Granted ports then bind themselves on the outside machine. Nothing to import.
 
 ### The alternative: startup flags
 
-Everything above also works as daemon arguments, which is what you want when the
-machine boots unattended or you are writing a systemd unit:
+The same declarations can also be passed as daemon arguments, which is useful
+for temporary overlays or generated units:
 
 ```sh
 ig daemon --service services.toml -a <TICKET_OUTSIDE> -e 5432,8080
@@ -88,7 +88,9 @@ ig daemon --service services.toml -a <TICKET_OUTSIDE> -e 5432,8080
 `--service` takes the same declarations as `expose`, in a file (see the
 reference below). Note the asymmetry: ports declared in a `--service` file are
 granted to the `-a` peers automatically, whereas a runtime `ig port expose`
-grants to every currently known peer unless `--to <key>` names one.
+grants to every currently known peer unless `--to <key>` names one. Peers added
+with `ig peer add` are persistent, so do not put `-a` in the unit just to keep a
+normal dial relationship after reboot.
 
 ### The alternative: enrollment tokens
 
@@ -97,14 +99,14 @@ to boot, a container in CI -- mint a one-time token instead:
 
 ```sh
 ig peer token --label ci > /run/token          # inside
-ig daemon -a <TICKET_INSIDE> --enroll-file /run/token   # outside
+ig peer add <TICKET_INSIDE> --enroll-file /run/token    # outside
 ```
 
 Three things about tokens that will bite otherwise: they live in memory, so
 restarting the inside daemon voids every outstanding one; they expire after five
-minutes; and they are only claimable at `ig daemon` startup, not by
-`ig peer add`. Prefer `--enroll-file` over `--enroll <TOKEN>` -- an argv value is
-visible in the process table and lands in shell history.
+minutes; and they authorize the next connection from the peer that presents
+them. Prefer `--enroll-file` over `--enroll <TOKEN>` -- an argv value is visible
+in the process table and lands in shell history.
 
 ## Keeping it running
 
@@ -129,13 +131,14 @@ executing the old code until `ig autostart restart`. It needs no `gh` and no
 token; on a private repository it
 needs `GH_TOKEN`/`GITHUB_TOKEN` or a logged-in `gh`.
 
-What you declare over the control socket -- grants, backends, `port bind`
-remaps -- is written to `<key>.state.json` and restored on startup, so do not
-bake it into the unit to survive reboots. Declarations passed to `ig daemon`
-work the other way round: they are an overlay for that run and are not recorded,
-so a `--service` file wins over a stored backend for the same port, and dropping
-`-e` from a unit drops that grant. Use the unit for what should be true every
-boot, and `ig port expose` for what you are deciding now.
+What you declare over the control socket -- dial peers from `peer add`, grants,
+backends, `port bind` remaps -- is written to `<key>.state.json` and restored on
+startup, so do not bake it into the unit to survive reboots. Declarations passed
+to `ig daemon` work the other way round: they are an overlay for that run and
+are not recorded, so a `--service` file wins over a stored backend for the same
+port, and dropping `-e` from a unit drops that grant. Use the unit to keep the
+daemon running and to apply intentional startup overlays; use `ig peer add` and
+`ig port expose` for what you are deciding now.
 
 ## Checking that it worked
 
@@ -156,11 +159,12 @@ means the backend is wrong, not that the tunnel is broken.
 
 Work down this list. Most of it is not guessable from the error message.
 
-**`peer add` fails right after the other daemon started.** Expected, not a
-misconfiguration. Endpoint discovery goes through n0's pkarr/DNS and the record
-is not published the instant the daemon binds. `peer add` does not retry on its
-own, so retry it yourself every few seconds; it typically lands within 15
-seconds. Do not start rewriting the config over this.
+**`peer add` succeeded but the peer is still offline.** That is a connectivity
+state, not a configuration failure. `peer add` records dial intent and the daemon
+keeps retrying; `ig status` flips to `online` when endpoint discovery and the
+peer connection come together. If it stays offline, check that the other side
+has pinned this daemon's current `ig id` or that you presented a fresh
+`--enroll-file` token.
 
 **A granted port never appears on the outside machine.** The grant names a
 specific key. Run `ig port ls` on the inside and check the `to` column actually
@@ -292,7 +296,7 @@ ig daemon [options]              Start the daemon
 ig id                            This daemon's endpoint id (its ticket)
 ig status                        Peers, exposed ports, local bindings
 
-ig peer add <ticket>             Connect to a peer
+ig peer add <ticket>             Dial a peer and keep reconnecting
 ig peer rm <ticket>              Disconnect, drop its pin
 ig peer ls                       Known peers, and what they expose to us
 ig peer pin <key> --label <l>    Authorize by key, no token

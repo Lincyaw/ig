@@ -92,10 +92,12 @@ ig daemon --service services.toml
 ig peer token --label desktop > /run/token   # one-time token for the other side
 ```
 
-The machine *outside* dials in with the ticket and the token:
+The machine *outside* runs its daemon, then dials in with the ticket and the
+token:
 
 ```sh
-ig daemon -a e51a1db4... --enroll-file /run/token
+ig daemon
+ig peer add e51a1db4... --enroll-file /run/token
 ```
 
 The ports show up on its `localhost`:
@@ -116,7 +118,9 @@ ig autostart install -- --service ~/.config/ig/services.toml
 ```
 
 That writes a systemd user unit or a LaunchAgent, starts it, and enables it at
-login. Everything after `--` is handed to `ig daemon`.
+login. Everything after `--` is handed to `ig daemon`. Peers added with
+`ig peer add` are restored from the daemon's state file, so they do not need to
+be repeated in the unit.
 
 ## More
 

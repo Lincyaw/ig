@@ -31,9 +31,9 @@ Diffing it between releases is the cheapest way to catch a breaking change.
 | 0 | Success | Includes a successful `--dry-run` |
 | 1 | Internal error | A bug, or an unclassified failure |
 | 2 | Invalid arguments or request | Bad flag, malformed peer key, invalid route table, a `--socket` path that cannot hold a socket |
-| 3 | Not found | Peer unreachable, unknown ticket |
+| 3 | Not found | Unknown peer, unknown ticket |
 | 4 | Denied | Refused on authorization grounds |
-| 5 | Conflict | Peer already added, two services claiming one port |
+| 5 | Conflict | Control socket already in use, two services claiming one port |
 | 7 | Unavailable | No daemon listening on `--socket`; GitHub unreachable for `upgrade`; no `systemctl`/`launchctl` for `autostart` |
 
 Codes 0-9 keep these meanings. Anything specific to a future subcommand will be
@@ -120,12 +120,13 @@ The daemon's secret key lives at `$XDG_STATE_HOME/ig/key`, falling back to
 `<key>.peers.json`. The key is 0600 and a state directory created by `ig` is
 0700; a directory that already exists is left alone.
 
-Grants, declared backends, and `port bind` remaps are written to
-`<key>.state.json` (0600, replaced atomically) and restored at startup, so what
-you declare over the control socket survives a restart. Declarations passed to
-`ig daemon` -- `-e`, `--service`, `--bind` -- are an overlay applied on top for
-that run and are *not* written there: a `--service` file wins over a stored
-backend for the same port, and dropping `-e` from a unit drops the grant.
+Dial peers added with `peer add`, grants, declared backends, and `port bind`
+remaps are written to `<key>.state.json` (0600, replaced atomically) and
+restored at startup, so what you declare over the control socket survives a
+restart. Declarations passed to `ig daemon` -- `-a`, `-e`, `--service`,
+`--bind` -- are an overlay applied on top for that run and are *not* written
+there: a `--service` file wins over a stored backend for the same port, and
+dropping `-e` from a unit drops the grant.
 
 The control socket is bound 0600: reaching it is enough to expose a port or mint
 an enrollment token. `ig daemon` exits 5 rather than displacing a daemon already
@@ -137,11 +138,12 @@ Enrollment tokens are the only secret this CLI handles. Pass them by file:
 
 ```sh
 ig peer token --label vm > /run/token        # minted on the operator
-ig daemon -a <ticket> --enroll-file /run/token
+ig peer add <ticket> --enroll-file /run/token
 ```
 
-`--enroll <TOKEN>` still works but puts the token in argv, where it is visible
-in the process table and lands in shell history. Prefer `--enroll-file`.
+`--enroll <TOKEN>` still works on `peer add` and `daemon -a`, but puts the token
+in argv, where it is visible in the process table and lands in shell history.
+Prefer `--enroll-file`.
 
 Peer keys are public and safe on the command line.
 

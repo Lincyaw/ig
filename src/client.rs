@@ -12,7 +12,7 @@
 
 use crate::protocol::{ErrorKind, Failure, ListInfo, Request, Response};
 use crate::service::{self, BackendSpec};
-use crate::{Command, Format, PeerCmd, PortCmd};
+use crate::{read_token, Command, Format, PeerCmd, PortCmd};
 use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
@@ -54,7 +54,19 @@ fn build_request(command: Command) -> Result<Request> {
         Command::Status => Request::List,
 
         Command::Peer { cmd } => match cmd {
-            PeerCmd::Add { ticket, dry_run } => Request::AddPeer { ticket, dry_run },
+            PeerCmd::Add {
+                ticket,
+                enroll_file,
+                enroll,
+                dry_run,
+            } => Request::AddPeer {
+                ticket,
+                enroll: match enroll_file {
+                    Some(path) => Some(read_token(&path)?),
+                    None => enroll,
+                },
+                dry_run,
+            },
             PeerCmd::Rm { ticket, dry_run } => Request::RemovePeer { ticket, dry_run },
             PeerCmd::Ls => Request::ListPeers,
             PeerCmd::Pin {

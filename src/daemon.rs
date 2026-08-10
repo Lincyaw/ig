@@ -206,7 +206,7 @@ impl Daemon {
         });
 
         for pin in pinned {
-            if let Err(e) = daemon.peers.add_pinned(&pin.key, &pin.label) {
+            if let Err(e) = daemon.peers.add_pinned(&pin.key, &pin.label).await {
                 error!("failed to load pinned peer {}: {}", pin.key, e);
             }
         }
@@ -268,6 +268,12 @@ impl Daemon {
         }
         for (port, local) in record.binds {
             self.peers.set_bind(port, Some(local)).await;
+        }
+        for peer in record.dial_peers {
+            match parse_key(&peer) {
+                Ok(id) => self.peers.ensure_dial_peer(id, None).await,
+                Err(e) => warn!("dropping unreadable dial peer {peer}: {e}"),
+            }
         }
         Ok(())
     }
@@ -370,16 +376,25 @@ impl Daemon {
     /// validation comes first everywhere -- keep it that way.
     pub async fn handle_request(self: &Arc<Self>, request: Request) -> Response {
         match request {
-            Request::AddPeer { ticket, dry_run } => {
+            Request::AddPeer {
+                ticket,
+                enroll,
+                dry_run,
+            } => {
                 match parse_key(&ticket) {
                     Err(e) => return Response::error(e),
-                    Ok(id) if dry_run => {
-                        return Response::done(true, format!("connect to peer {id}"))
-                    }
+                    Ok(id) if dry_run => return Response::done(true, format!("dial peer {id}")),
                     Ok(_) => {}
                 }
-                match self.peers.add_peer(&ticket, None).await {
-                    Ok(()) => Response::done(false, format!("connected to peer {ticket}")),
+                let id = match parse_key(&ticket) {
+                    Ok(id) => id,
+                    Err(e) => return Response::error(e),
+                };
+                match self.peers.add_peer(&ticket, enroll).await {
+                    Ok(()) => match self.remember(|r| r.dial_peer(&id.to_string())).await {
+                        Ok(()) => Response::done(false, format!("dialing peer {ticket}")),
+                        Err(e) => Response::error(e),
+                    },
                     Err(e) => Response::error(e),
                 }
             }
@@ -401,7 +416,7 @@ impl Daemon {
                     // eviction deliberately does not come through here: it did
                     // not mean "forget this peer", so the record keeps its
                     // grants and a restart restores them.
-                    Ok(()) => match self.remember(|r| r.revoke_grantee(&id)).await {
+                    Ok(()) => match self.remember(|r| r.forget_peer(&id)).await {
                         Ok(()) => Response::done(false, format!("removed peer {ticket}")),
                         Err(e) => Response::error(e),
                     },
@@ -527,7 +542,7 @@ impl Daemon {
                     }
                     Ok(_) => {}
                 }
-                match self.peers.pin_peer(&key, &label) {
+                match self.peers.pin_peer(&key, &label).await {
                     Ok(()) => Response::done(false, format!("pinned {key} as \"{label}\"")),
                     Err(e) => Response::error(e),
                 }

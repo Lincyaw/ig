@@ -32,12 +32,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 struct Peer {
     endpoint_id: EndpointId,
     /// Label assigned at enrollment (None for peers added by ticket)
-    label: Option<String>,
-    /// Whether we dial this peer to reconnect. True for peers added by
-    /// ticket; enrolled/pinned peers dial us, so we just wait.
-    dial: bool,
+    label: RwLock<Option<String>>,
+    /// Whether we dial this peer to reconnect. A pinned peer starts as
+    /// wait-only, but `peer add` can promote it to a dial target later.
+    dial: AtomicBool,
     /// Token to present on connect (workload side, from --enroll)
-    enroll_token: Option<String>,
+    enroll_token: RwLock<Option<String>>,
     connection: RwLock<Option<Connection>>,
     /// Ports this peer exposes
     exposed_ports: RwLock<Vec<u16>>,
@@ -67,9 +67,9 @@ impl Peer {
     ) -> Arc<Self> {
         Arc::new(Self {
             endpoint_id,
-            label,
-            dial,
-            enroll_token,
+            label: RwLock::new(label),
+            dial: AtomicBool::new(dial),
+            enroll_token: RwLock::new(enroll_token),
             connection: RwLock::new(connection),
             exposed_ports: RwLock::new(Vec::new()),
             bindings: DashMap::new(),
@@ -121,9 +121,11 @@ impl PeerManager {
         }
     }
 
-    /// Add a new peer and connect to it. If `enroll_token` is set, present
-    /// it on connect and on every reconnect (the peer ignores it once we
-    /// are pinned).
+    /// Add a peer to the active dial set. If it is already known because it was
+    /// pinned or enrolled, promote it instead of rejecting the command: trust
+    /// and dial intent are separate decisions that can be made in either order.
+    /// If `enroll_token` is set, present it on every reconnect (the peer
+    /// ignores it once we are pinned).
     pub async fn add_peer(
         self: &Arc<Self>,
         ticket: &str,
@@ -133,44 +135,59 @@ impl PeerManager {
             .parse()
             .map_err(|e| Failure::new(ErrorKind::Invalid, format!("invalid ticket: {e}")))?;
 
-        // Check if already connected
-        if self.peers.contains_key(&endpoint_id) {
-            return Err(Failure::new(ErrorKind::Conflict, "peer already exists").into());
-        }
-
-        // Connect to the peer
-        let conn = self
-            .endpoint
-            .connect(endpoint_id, ALPN)
-            .await
-            .map_err(|e| Failure::new(ErrorKind::NotFound, format!("cannot reach peer: {e}")))?;
-
-        info!("connected to {}", endpoint_id);
-
-        let peer = Peer::new(endpoint_id, None, true, enroll_token, Some(conn.clone()));
-
-        if let Some(token) = &peer.enroll_token {
-            let msg = PeerMessage::Enroll {
-                token: token.clone(),
-            };
-            if let Err(e) = Self::send_message(&conn, &msg).await {
-                warn!("failed to send enroll token to {}: {}", endpoint_id, e);
-            }
-        }
-
-        self.peers.insert(endpoint_id, peer.clone());
-        self.spawn_connection_loop(peer);
-
+        self.ensure_dial_peer(endpoint_id, enroll_token).await;
         Ok(())
     }
 
+    pub async fn ensure_dial_peer(
+        self: &Arc<Self>,
+        endpoint_id: EndpointId,
+        enroll_token: Option<String>,
+    ) {
+        if let Some(entry) = self.peers.get(&endpoint_id) {
+            let peer = entry.value().clone();
+            drop(entry);
+
+            peer.dial.store(true, Ordering::Relaxed);
+            if let Some(token) = enroll_token {
+                Self::set_enroll_token(&peer, token).await;
+            }
+            // A pinned peer may be waiting for an incoming connection; wake it
+            // so it notices that `peer add` changed the dial decision.
+            peer.conn_notify.notify_one();
+            info!("will dial peer {}", endpoint_id);
+            return;
+        }
+
+        let peer = Peer::new(endpoint_id, None, true, enroll_token, None);
+        self.peers.insert(endpoint_id, peer.clone());
+        self.spawn_connection_loop(peer);
+        info!("will dial peer {}", endpoint_id);
+    }
+
+    async fn set_enroll_token(peer: &Arc<Peer>, token: String) {
+        *peer.enroll_token.write().await = Some(token.clone());
+
+        let conn = peer.connection.read().await.clone();
+        if let Some(conn) = conn.as_ref() {
+            let msg = PeerMessage::Enroll { token };
+            if let Err(e) = Self::send_message(conn, &msg).await {
+                warn!("failed to send enroll token to {}: {}", peer.endpoint_id, e);
+            }
+        }
+    }
+
     /// Register a peer pinned at a previous enrollment (loaded at startup).
-    /// We never dial it -- it phones home.
-    pub fn add_pinned(self: &Arc<Self>, key: &str, label: &str) -> Result<()> {
+    /// We do not dial a pin by default, but an existing dial target keeps
+    /// dialing after it becomes pinned.
+    pub async fn add_pinned(self: &Arc<Self>, key: &str, label: &str) -> Result<()> {
         let endpoint_id: EndpointId = key
             .parse()
             .map_err(|e| Failure::new(ErrorKind::Invalid, format!("invalid peer key: {e}")))?;
-        if self.peers.contains_key(&endpoint_id) {
+        if let Some(entry) = self.peers.get(&endpoint_id) {
+            let peer = entry.value().clone();
+            drop(entry);
+            *peer.label.write().await = Some(label.to_string());
             return Ok(());
         }
         let peer = Peer::new(endpoint_id, Some(label.to_string()), false, None, None);
@@ -183,8 +200,8 @@ impl PeerManager {
     /// Pin a peer by key under a label without a token (host-attested
     /// enrollment): register it live so it is authorized when it phones
     /// home, and persist the pin across restarts. Idempotent.
-    pub fn pin_peer(self: &Arc<Self>, key: &str, label: &str) -> Result<()> {
-        self.add_pinned(key, label)?;
+    pub async fn pin_peer(self: &Arc<Self>, key: &str, label: &str) -> Result<()> {
+        self.add_pinned(key, label).await?;
         self.pins.add(key, label)
     }
 
@@ -225,7 +242,7 @@ impl PeerManager {
                 return;
             }
 
-            if !peer.dial {
+            if !peer.dial.load(Ordering::Relaxed) {
                 // This peer phones home; wait for an incoming connection
                 peer.conn_notify.notified().await;
                 if peer.removed.load(Ordering::Relaxed) {
@@ -241,6 +258,28 @@ impl PeerManager {
                     return;
                 }
 
+                match manager.endpoint.connect(peer.endpoint_id, ALPN).await {
+                    Ok(conn) => {
+                        info!("reconnected to {}", peer.endpoint_id);
+                        *peer.connection.write().await = Some(conn.clone());
+                        // Re-present the enroll token in case the peer never
+                        // processed it (it ignores the message once we are pinned)
+                        let enroll_token = peer.enroll_token.read().await.clone();
+                        if let Some(token) = enroll_token {
+                            let msg = PeerMessage::Enroll { token };
+                            if let Err(e) = Self::send_message(&conn, &msg).await {
+                                warn!("failed to send enroll token: {}", e);
+                            }
+                        }
+                        Self::send_exposed_ports_to_peer(&peer, &manager.grants).await;
+                        backoff = BACKOFF_INITIAL;
+                        break;
+                    }
+                    Err(e) => {
+                        warn!("reconnect to {} failed: {}", peer.endpoint_id, e);
+                    }
+                }
+
                 info!("reconnecting to {} in {:?}", peer.endpoint_id, backoff);
 
                 // Wait for backoff, but wake early if an incoming connection arrives
@@ -252,34 +291,7 @@ impl PeerManager {
                         break;
                     }
                 }
-
-                if peer.removed.load(Ordering::Relaxed) {
-                    return;
-                }
-
-                match manager.endpoint.connect(peer.endpoint_id, ALPN).await {
-                    Ok(conn) => {
-                        info!("reconnected to {}", peer.endpoint_id);
-                        *peer.connection.write().await = Some(conn.clone());
-                        // Re-present the enroll token in case the peer never
-                        // processed it (it ignores the message once we are pinned)
-                        if let Some(token) = &peer.enroll_token {
-                            let msg = PeerMessage::Enroll {
-                                token: token.clone(),
-                            };
-                            if let Err(e) = Self::send_message(&conn, &msg).await {
-                                warn!("failed to send enroll token: {}", e);
-                            }
-                        }
-                        Self::send_exposed_ports_to_peer(&peer, &manager.grants).await;
-                        backoff = BACKOFF_INITIAL;
-                        break;
-                    }
-                    Err(e) => {
-                        warn!("reconnect to {} failed: {}", peer.endpoint_id, e);
-                        backoff = (backoff * 2).min(BACKOFF_MAX);
-                    }
-                }
+                backoff = (backoff * 2).min(BACKOFF_MAX);
             }
         }
     }
@@ -408,22 +420,21 @@ impl PeerManager {
                     // port number. Be loud, and drop the announcer's
                     // connection -- it stays enrolled, so fixing the number
                     // is all it takes to get back in.
+                    let holder_label = Self::label_for(&holder).await;
                     error!(
                         "rejected incoming peer {}: port {} already held by connected peer {} (\"{}\")",
                         peer.endpoint_id,
                         port,
                         holder.endpoint_id,
-                        holder.label.as_deref().unwrap_or("-")
+                        holder_label
                     );
                     self.disconnect(&peer.endpoint_id, "port collision").await;
                     return;
                 }
+                let holder_label = Self::label_for(&holder).await;
                 warn!(
                     "evicting stale peer {} (\"{}\"): port {} reclaimed by {}",
-                    holder.endpoint_id,
-                    holder.label.as_deref().unwrap_or("-"),
-                    port,
-                    peer.endpoint_id
+                    holder.endpoint_id, holder_label, port, peer.endpoint_id
                 );
                 self.disconnect(&holder.endpoint_id, "stale, port reclaimed")
                     .await;
@@ -708,12 +719,13 @@ impl PeerManager {
             for &port in ports {
                 if let Some(holder) = self.find_holder(self.local_for(port), &remote_id) {
                     if Self::probe_peer(&holder).await {
+                        let holder_label = Self::label_for(&holder).await;
                         error!(
                             "rejected incoming peer {}: port {} already held by connected peer {} (\"{}\")",
                             remote_id,
                             port,
                             holder.endpoint_id,
-                            holder.label.as_deref().unwrap_or("-")
+                            holder_label
                         );
                         conn.close(0u32.into(), b"port collision");
                         return Ok(None);
@@ -775,7 +787,7 @@ impl PeerManager {
             };
             result.push(PeerInfo {
                 key: peer.endpoint_id.to_string(),
-                label: peer.label.clone(),
+                label: peer.label.read().await.clone(),
                 online: connected,
                 they_expose: peer.exposed_ports.read().await.clone(),
             });
@@ -797,6 +809,14 @@ impl PeerManager {
             }
         }
         result
+    }
+
+    async fn label_for(peer: &Arc<Peer>) -> String {
+        peer.label
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| "-".to_string())
     }
 }
 

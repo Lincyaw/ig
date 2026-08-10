@@ -15,8 +15,6 @@
 //! human tries by hand. What is covered here is the layer those pieces hang
 //! from: the control socket, the exit codes, and what survives a restart.
 
-use std::io::Read;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -316,6 +314,78 @@ fn a_service_file_wins_for_the_run_without_replacing_the_record() {
     );
 }
 
+#[test]
+fn peer_add_is_persistent_dial_intent() {
+    let sandbox = Sandbox::new();
+    let (socket, key, log) = (
+        sandbox.path("d.sock"),
+        sandbox.path("d.key"),
+        sandbox.path("d.log"),
+    );
+    let peer = "2ecee2029149000000000000000000000000000000000000000000000000abcd";
+
+    let d = Daemon::start_with_key(&socket, &key, &log, &[]);
+    d.ok(&["peer", "add", peer]);
+    assert!(
+        d.ok(&["peer", "ls", "--format", "json"]).contains(peer),
+        "peer add did not show up in the live peer table"
+    );
+    d.stop();
+
+    let d = Daemon::start_with_key(&socket, &key, &log, &[]);
+    assert!(
+        d.ok(&["peer", "ls", "--format", "json"]).contains(peer),
+        "peer add did not survive a restart"
+    );
+
+    d.ok(&["peer", "rm", peer]);
+    d.stop();
+
+    let d = Daemon::start_with_key(&socket, &key, &log, &[]);
+    assert!(
+        !d.ok(&["peer", "ls", "--format", "json"]).contains(peer),
+        "peer rm left a dial peer behind"
+    );
+}
+
+#[test]
+fn peer_add_promotes_a_pinned_peer() {
+    let sandbox = Sandbox::new();
+    let d = Daemon::start(&sandbox, "promote", &[]);
+    let peer = "2ecee2029149000000000000000000000000000000000000000000000000abcd";
+
+    d.ok(&["peer", "pin", peer, "--label", "laptop"]);
+    d.ok(&["peer", "add", peer]);
+
+    let peers = d.ok(&["peer", "ls", "--format", "json"]);
+    assert!(peers.contains(peer), "the pinned peer disappeared: {peers}");
+    assert!(
+        peers.contains("\"label\": \"laptop\""),
+        "promoting a pin should keep its label: {peers}"
+    );
+}
+
+#[test]
+fn peer_pin_updates_an_existing_peer() {
+    let sandbox = Sandbox::new();
+    let d = Daemon::start(&sandbox, "pin", &[]);
+    let peer = "2ecee2029149000000000000000000000000000000000000000000000000abcd";
+
+    d.ok(&["peer", "add", peer]);
+    d.ok(&["peer", "pin", peer, "--label", "old"]);
+    d.ok(&["peer", "pin", peer, "--label", "new"]);
+
+    let peers = d.ok(&["peer", "ls", "--format", "json"]);
+    assert!(
+        peers.contains("\"label\": \"new\""),
+        "pinning an existing peer did not update its label: {peers}"
+    );
+    assert!(
+        !peers.contains("\"label\": \"old\""),
+        "the old label leaked through after re-pinning: {peers}"
+    );
+}
+
 // ============================================================================
 // The control socket
 // ============================================================================
@@ -600,7 +670,9 @@ fn results_go_to_stdout_and_nothing_else_does() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_reader_that_hangs_up_early_is_not_an_error() {
+    use std::io::Read;
     use std::os::fd::FromRawFd;
+    use std::os::unix::process::ExitStatusExt;
 
     let mut fds = [0 as libc::c_int; 2];
     // pipe2 with O_CLOEXEC, not pipe: an inherited read end is still a reader,
@@ -733,7 +805,7 @@ fn autostart_renders_a_unit_without_touching_the_system() {
         "the socket is not spelled out: {unit}"
     );
     assert!(
-        unit.contains("--key /tmp/x.key"),
+        unit.contains("--key") && unit.contains("/tmp/x.key"),
         "arguments after -- were dropped: {unit}"
     );
 

@@ -21,6 +21,9 @@ pub const ALPN: &[u8] = b"PAI_SHO/1";
 pub enum Request {
     AddPeer {
         ticket: String,
+        /// Enrollment token to present while connecting, when the peer has not
+        /// pinned this daemon yet.
+        enroll: Option<String>,
         dry_run: bool,
     },
     RemovePeer {
