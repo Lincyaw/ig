@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, RwLock};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -780,8 +780,30 @@ impl PeerManager {
         let remote_id = conn.remote_id();
 
         let peer = if let Some(peer) = self.peers.get(&remote_id) {
-            // Known peer reconnecting -- close old connection, install new one
             let mut conn_guard = peer.connection.write().await;
+
+            // Simultaneous open: both sides dialed at once, so we already hold a
+            // live connection and another just arrived. Without a tie-break each
+            // side keeps replacing the other's connection -- and closing the one
+            // the other is using -- so neither ever settles: a permanent
+            // reconnect storm. Resolve it the same way on both sides so exactly
+            // one connection survives: the lower-id endpoint keeps its own and
+            // rejects the duplicate; the higher-id endpoint yields. Only guards
+            // a genuinely live connection, so an ordinary reconnect after a drop
+            // still replaces.
+            if let Some(existing) = conn_guard.as_ref() {
+                if existing.close_reason().is_none()
+                    && keeps_over_incoming(self.endpoint.id(), remote_id)
+                {
+                    drop(conn_guard);
+                    conn.close(0u32.into(), b"duplicate");
+                    debug!("kept existing connection, rejected duplicate from {remote_id}");
+                    return Ok(());
+                }
+            }
+
+            // Known peer reconnecting (or we are the side that yields) -- close
+            // old connection, install new one.
             if let Some(old_conn) = conn_guard.take() {
                 old_conn.close(0u32.into(), b"replaced");
             }
@@ -1007,5 +1029,43 @@ impl PeerConnection for Arc<Peer> {
         send.write_all(&port.to_be_bytes()).await?;
 
         Ok((send, recv))
+    }
+}
+
+/// Which side keeps its connection when both dialed at once. Decided by node id
+/// so both peers reach the same verdict from opposite seats: the lower id keeps
+/// its own and rejects the duplicate, the higher id yields. Distinct ids always
+/// disagree here, so exactly one side keeps -- which is what makes the pair
+/// converge on a single connection instead of trading replacements forever.
+fn keeps_over_incoming(local: EndpointId, remote: EndpointId) -> bool {
+    local.as_bytes() < remote.as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+
+    fn key(n: u8) -> EndpointId {
+        SecretKey::from_bytes(&[n; 32]).public()
+    }
+
+    #[test]
+    fn simultaneous_open_leaves_exactly_one_keeper() {
+        let (a, b) = (key(1), key(2));
+        // Seen from each seat, the verdicts must disagree: one keeps, one
+        // yields. If both kept (or both yielded) the pair could never settle.
+        assert_ne!(
+            keeps_over_incoming(a, b),
+            keeps_over_incoming(b, a),
+            "both sides made the same choice -- the duel would not converge"
+        );
+    }
+
+    #[test]
+    fn the_lower_id_is_the_keeper() {
+        let (lo, hi) = (key(1), key(9));
+        assert!(keeps_over_incoming(lo, hi), "lower id should keep its own");
+        assert!(!keeps_over_incoming(hi, lo), "higher id should yield");
     }
 }
