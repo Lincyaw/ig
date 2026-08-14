@@ -34,11 +34,18 @@ impl Tokens {
     fn mint_with_ttl(&self, label: String, ttl: Duration) -> String {
         let bytes: [u8; 32] = rand::rng().random();
         let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-        self.pending.lock().unwrap().insert(
+        let now = Instant::now();
+        let mut pending = self.pending.lock().unwrap();
+        // Pruned on the way in as well as on the way out. A token that is minted
+        // and then never presented is the ordinary case -- an enrollment that
+        // was set up and did not happen -- and pruning only in `claim` left
+        // every one of those in memory for the life of the daemon.
+        pending.retain(|_, t| t.expires > now);
+        pending.insert(
             token.clone(),
             PendingToken {
                 label,
-                expires: Instant::now() + ttl,
+                expires: now + ttl,
             },
         );
         token
@@ -138,6 +145,23 @@ mod tests {
         let tokens = Tokens::default();
         let token = tokens.mint_with_ttl("rustdev".to_string(), Duration::ZERO);
         assert_eq!(tokens.claim(&token), None);
+    }
+
+    /// A token that is minted and never presented is the ordinary case -- an
+    /// enrollment that was set up and did not happen. Pruning only in `claim`
+    /// meant nobody ever collected those, and they sat there for the life of
+    /// the daemon.
+    #[test]
+    fn minting_clears_out_what_has_expired() {
+        let tokens = Tokens::default();
+        for _ in 0..4 {
+            tokens.mint_with_ttl("nobody-came".to_string(), Duration::ZERO);
+        }
+        let live = tokens.mint("rustdev".to_string());
+
+        let pending = tokens.pending.lock().unwrap();
+        assert_eq!(pending.len(), 1, "expired tokens were kept");
+        assert!(pending.contains_key(&live), "the live token was pruned");
     }
 
     #[test]
