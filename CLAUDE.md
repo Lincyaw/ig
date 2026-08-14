@@ -108,9 +108,11 @@ Commits are conventional, lowercase, imperative, no scopes — `feat:`, `fix:`,
 ("fix: autostart install must replace a running daemon"), and the body explains
 the failure, why it mattered, and how it was found.
 
-Releases, when asked: bump `Cargo.toml`, then commit `release: X.Y.Z` with a
-body justifying the semver choice against `docs/CONTRACT.md`. Never push tags —
-that triggers the release workflow, which is the maintainer's call.
+Releases, when asked: bump `Cargo.toml`, commit `release: X.Y.Z` with a body
+justifying the semver choice against `docs/CONTRACT.md`, push, then tag
+`vX.Y.Z` and push the tag — that is what "release" means here, and the tag is
+what triggers the release workflow (`.github/workflows/release.yml`, on `v*`).
+"Cut a release" includes the tag; do not stop at the commit.
 
 Stale names and dead references (`iroh-gate`, `pai-sho`) can be fixed in passing
 when already editing nearby.
