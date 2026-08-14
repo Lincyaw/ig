@@ -127,6 +127,10 @@ impl State {
     }
 }
 
+/// Cheap to clone so a save can be handed to a blocking thread without the
+/// caller giving up its handle: the write ends in fsync, which has no business
+/// running on a runtime thread that is also carrying tunnels.
+#[derive(Clone)]
 pub struct Store {
     path: PathBuf,
 }

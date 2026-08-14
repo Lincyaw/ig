@@ -285,7 +285,16 @@ impl Daemon {
     async fn remember(&self, edit: impl FnOnce(&mut State)) -> Result<()> {
         let mut record = self.record.write().await;
         edit(&mut record);
-        self.store.save(&record)
+        // The write ends in fsync, so it goes to a blocking thread: a runtime
+        // thread parked on a busy disk is a runtime thread not copying bytes for
+        // every tunnel this daemon is carrying. The record lock is deliberately
+        // held across it -- it is the only thing keeping two edits from reaching
+        // the file in the opposite order to the one they were made in.
+        let state = record.clone();
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.save(&state))
+            .await
+            .context("the state write did not finish")?
     }
 
     /// Apply the restored record to the live tables. Runs before any startup
