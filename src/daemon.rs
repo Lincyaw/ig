@@ -443,15 +443,13 @@ impl Daemon {
                 enroll,
                 dry_run,
             } => {
-                match parse_key(&ticket) {
-                    Err(e) => return Response::error(e),
-                    Ok(id) if dry_run => return Response::done(true, format!("dial peer {id}")),
-                    Ok(_) => {}
-                }
                 let id = match parse_key(&ticket) {
                     Ok(id) => id,
                     Err(e) => return Response::error(e),
                 };
+                if dry_run {
+                    return Response::done(true, format!("dial peer {id}"));
+                }
                 match self.peers.add_peer(&ticket, enroll).await {
                     Ok(()) => match self.remember(|r| r.dial_peer(&id.to_string())).await {
                         Ok(()) => Response::done(false, format!("dialing peer {ticket}")),
