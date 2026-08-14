@@ -756,9 +756,47 @@ impl PeerManager {
         info!("enrolled {} as \"{}\"", remote_id, label);
         self.pins.add(&remote_id.to_string(), &label)?;
 
-        let peer = Peer::new(remote_id, Some(label), false, None, Some(conn));
-        self.peers.insert(remote_id, peer.clone());
-        self.spawn_connection_loop(peer.clone());
+        // Adopt an entry that appeared while this peer was presenting its token,
+        // rather than replacing it. `peer add` for the same key can land inside
+        // the enrollment window, and overwriting what it inserted drops its dial
+        // intent and orphans its connection loop -- nothing sets `removed` on a
+        // peer that was silently dropped from the map, so that loop runs for the
+        // life of the daemon against a peer `list`, `disconnect` and `forget` can
+        // no longer see, holding bindings none of them can release.
+        let enrolled = Peer::new(
+            remote_id,
+            Some(label.clone()),
+            false,
+            None,
+            Some(conn.clone()),
+        );
+        let existing = {
+            use dashmap::mapref::entry::Entry;
+            match self.peers.entry(remote_id) {
+                Entry::Occupied(entry) => Some(entry.get().clone()),
+                Entry::Vacant(entry) => {
+                    entry.insert(enrolled.clone());
+                    None
+                }
+            }
+        };
+
+        let peer = match existing {
+            Some(peer) => {
+                *peer.label.write().await = Some(label);
+                if let Some(old) = peer.connection.write().await.replace(conn) {
+                    old.close(0u32.into(), b"replaced");
+                }
+                // Its loop may be waiting on a dial or on an incoming
+                // connection; either way it has one now.
+                peer.conn_notify.notify_one();
+                peer
+            }
+            None => {
+                self.spawn_connection_loop(enrolled.clone());
+                enrolled
+            }
+        };
 
         if let Some(ports) = early_ports {
             self.update_peer_ports(&peer, ports).await;
