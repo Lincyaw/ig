@@ -31,7 +31,9 @@
 use crate::protocol::{ErrorKind, Failure};
 use crate::Format;
 use anyhow::{Context, Result};
-use iroh::{protocol::Router, Endpoint, EndpointAddr, SecretKey};
+use iroh::{
+    address_lookup::memory::MemoryLookup, protocol::Router, Endpoint, EndpointAddr, SecretKey,
+};
 use n0_future::StreamExt;
 
 use iroh_blobs::{
@@ -132,11 +134,37 @@ fn trim_addrs(mut addr: EndpointAddr) -> EndpointAddr {
 /// identity, so it would collide with a running daemon, and an offer that
 /// carries no long-term identity cannot be tied to the machine's other traffic.
 async fn ephemeral_endpoint() -> Result<Endpoint> {
-    Endpoint::builder(iroh::endpoint::presets::N0)
-        .secret_key(SecretKey::generate(&mut rand::rng()))
-        .bind()
-        .await
-        .context("failed to create an endpoint")
+    build_endpoint(None).await
+}
+
+/// The same, but already knowing how to reach `addr`.
+///
+/// The downloader dials by endpoint id alone, so without this the addresses a
+/// ticket carries are never used and reaching the sender rests entirely on the
+/// n0 DNS lookup -- which needs the internet. Two machines on a LAN with no
+/// route out then cannot transfer at all, which is the exact case `trim_addrs`
+/// keeps the direct addresses in a ticket for. Seeding a lookup with them is
+/// what connects the two halves.
+async fn endpoint_knowing(addr: EndpointAddr) -> Result<Endpoint> {
+    build_endpoint(Some(addr)).await
+}
+
+async fn build_endpoint(known: Option<EndpointAddr>) -> Result<Endpoint> {
+    let mut builder = Endpoint::builder(iroh::endpoint::presets::N0)
+        .secret_key(SecretKey::generate(&mut rand::rng()));
+    if let Some(addr) = known {
+        builder = builder.address_lookup(seeded_lookup(addr));
+    }
+    builder.bind().await.context("failed to create an endpoint")
+}
+
+/// A lookup that answers for exactly one endpoint: the one a ticket named.
+/// Alongside the n0 DNS lookup rather than instead of it, so a ticket whose
+/// addresses have gone stale still resolves the usual way.
+fn seeded_lookup(addr: EndpointAddr) -> MemoryLookup {
+    let lookup = MemoryLookup::new();
+    lookup.add_endpoint_info(addr);
+    lookup
 }
 
 /// Wait a little for a relay, and say so if there is not one: that is the
@@ -365,7 +393,9 @@ pub async fn recv(
         )
     })?;
 
-    let endpoint = ephemeral_endpoint().await?;
+    // Built knowing the ticket's own addresses, so a sender on this LAN is
+    // reachable without asking the internet who it is.
+    let endpoint = endpoint_knowing(ticket.addr().clone()).await?;
 
     // The directory the file will land in. Worked out before anything is
     // transferred, and checked: discovering that the destination does not exist
@@ -783,6 +813,30 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// The addresses in a ticket have to reach the endpoint that dials with it.
+    /// They did not: the downloader dials by endpoint id alone, so everything
+    /// `trim_addrs` carefully preserves was dropped on the floor and a fetch
+    /// rested entirely on the n0 DNS lookup -- which is to say, on the
+    /// internet, in the one case the direct addresses exist for.
+    #[test]
+    fn the_receiver_learns_the_addresses_the_ticket_carries() {
+        let addr = addr_with(vec![ip("10.0.0.5:4123"), ip("127.0.0.1:4123")]);
+        let id = addr.id;
+
+        let lookup = seeded_lookup(addr);
+        let known = lookup
+            .get_endpoint_info(id)
+            .expect("the ticket's endpoint is unknown to the lookup that was seeded with it");
+
+        let addrs: Vec<String> = known.data.addrs().map(|a| a.to_string()).collect();
+        for want in ["10.0.0.5:4123", "127.0.0.1:4123"] {
+            assert!(
+                addrs.iter().any(|a| a.contains(want)),
+                "{want} did not survive into the lookup: {addrs:?}"
+            );
+        }
     }
 
     /// The sender picks this string. It must not be able to pick where the file
