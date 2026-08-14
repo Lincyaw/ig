@@ -546,6 +546,45 @@ fn unexpose_retires_the_service_however_it_is_spelled() {
     }
 }
 
+/// `peer rm` can leave a port with no grantee, and the rule for that port is the
+/// same one `unexpose` follows: nobody can reach it, so it keeps no backend.
+/// This path used to skip it, and the backend stayed registered somewhere
+/// nothing lists -- so the next `expose` of that port silently served the
+/// removed peer's upstream to whoever was granted it next, and a restart
+/// disagreed with the running daemon because the record had retired it already.
+#[test]
+fn removing_a_peer_retires_the_ports_only_it_could_reach() {
+    let sandbox = Sandbox::new();
+    let d = Daemon::start(&sandbox, "rm", &[]);
+    let gone = "2ecee2029149000000000000000000000000000000000000000000000000abcd";
+    let other = "2ecee2029149000000000000000000000000000000000000000000000000abce";
+
+    d.ok(&["peer", "add", gone]);
+    d.ok(&[
+        "port",
+        "expose",
+        "17100",
+        "--to",
+        gone,
+        "--upstream",
+        "secret.internal:1",
+    ]);
+    d.ok(&["peer", "rm", gone]);
+
+    d.ok(&["peer", "add", other]);
+    d.ok(&["port", "expose", "17100", "--to", other]);
+
+    let ports = d.ok(&["port", "ls", "--format", "json"]);
+    assert!(
+        !ports.contains("secret.internal:1"),
+        "a removed peer's upstream was served to a peer that was never granted it: {ports}"
+    );
+    assert!(
+        ports.contains("default 127.0.0.1:17100"),
+        "an undeclared port should fall back to the default: {ports}"
+    );
+}
+
 #[test]
 fn a_dry_run_reports_and_changes_nothing() {
     let sandbox = Sandbox::new();

@@ -616,7 +616,26 @@ impl PeerManager {
             peer.conn_notify.notify_one();
         }
 
-        self.grants.write().await.revoke_grantee(endpoint_id);
+        // Losing a peer can leave a port with no grantee at all, and a port
+        // nobody can reach must not keep its backend. `unexpose` has always
+        // followed that rule and so has the record, but this path did not: the
+        // backend stayed registered where nothing lists it, and the next
+        // `expose` of that port served the removed peer's upstream to whoever
+        // was granted it next. It also made a restart disagree with the running
+        // daemon, since the record had already retired it.
+        let orphaned: Vec<u16> = {
+            let mut grants = self.grants.write().await;
+            let held = grants.ports_for(endpoint_id);
+            grants.revoke_grantee(endpoint_id);
+            let left = grants.ports();
+            held.into_iter().filter(|p| !left.contains(p)).collect()
+        };
+        for port in orphaned {
+            if self.services.remove(port) {
+                info!("retired service on port {}", port);
+            }
+        }
+
         if let Err(e) = self.pins.remove(&endpoint_id.to_string()) {
             warn!("failed to remove pin for {}: {}", endpoint_id, e);
         }
