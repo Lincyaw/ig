@@ -427,6 +427,36 @@ fn a_second_daemon_on_one_socket_refuses() {
     assert_eq!(first.ok(&["id"]), id, "the first daemon was disturbed");
 }
 
+/// The probe above answers "is someone listening", which is not the same
+/// question as "may I have this path". Unlinking the socket makes the first
+/// answer no while the daemon holding it is still very much alive and still
+/// serving its peers -- and the second daemon that then bound the path was the
+/// two-daemons-one-path failure the probe exists to prevent, arrived at through
+/// the probe. The lock is what closes it.
+#[test]
+fn a_second_daemon_refuses_even_with_the_socket_unlinked() {
+    let sandbox = Sandbox::new();
+    let first = Daemon::start(&sandbox, "a", &[]);
+
+    std::fs::remove_file(&first.socket).unwrap();
+
+    let out = ig()
+        .arg("--socket")
+        .arg(&first.socket)
+        .arg("daemon")
+        .arg("--key")
+        .arg(sandbox.path("dup.key"))
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "a second daemon took a path a live one holds: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Too long for sockaddr_un. The argument is wrong, which is not the same thing
 /// as the daemon being down -- telling someone to start one sends them the wrong
 /// way.

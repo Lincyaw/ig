@@ -130,7 +130,10 @@ dropping `-e` from a unit drops the grant.
 
 The control socket is bound 0600: reaching it is enough to expose a port or mint
 an enrollment token. `ig daemon` exits 5 rather than displacing a daemon already
-listening on that path, and clears a socket left behind by one that is gone.
+listening on that path, and clears a socket left behind by one that is gone. The
+claim on the path is held by `<socket>.lock` (0600), so a second daemon exits 5
+even if the socket file itself has been unlinked; the kernel releases the lock
+when the process ends, so a crash leaves nothing to clean up.
 
 ## Secrets
 

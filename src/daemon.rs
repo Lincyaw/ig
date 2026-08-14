@@ -51,6 +51,55 @@ fn default_key_path() -> PathBuf {
     base.join("ig").join("key")
 }
 
+/// The exclusive claim on a control socket path, held for as long as the daemon
+/// runs. Dropping it, or exiting, releases the lock.
+struct Claim {
+    _lock: std::fs::File,
+}
+
+/// Take the claim on `path`, or report who has it.
+///
+/// The probe below can tell a live daemon from the socket a crash left behind,
+/// but "probe, unlink, bind" is three steps and the exclusion has to be one: two
+/// daemons starting together can each find nothing alive, each unlink, and each
+/// bind, leaving the loser holding a socket that no path reaches -- which is the
+/// exact failure the probe exists to prevent. flock(2) settles it in a single
+/// step, and the kernel drops it when the process dies, so a crash leaves
+/// nothing to clean up and no stale lock to reason about.
+///
+/// 0600 like everything else here: the lock sits beside a socket that is already
+/// the whole control plane.
+fn claim_socket_path(path: &Path) -> Result<Claim> {
+    use std::os::unix::io::AsRawFd;
+
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock = opts
+        .open(&lock_path)
+        .with_context(|| format!("failed to open {}", lock_path.display()))?;
+
+    // Safety: flock on a descriptor this function owns and has not shared.
+    let taken = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    if !taken {
+        return Err(Failure::new(
+            ErrorKind::Conflict,
+            format!(
+                "a daemon is already listening on {}; stop it first, or pass \
+                 a different --socket",
+                path.display()
+            ),
+        )
+        .into());
+    }
+    Ok(Claim { _lock: lock })
+}
+
 /// Claim the control socket, or refuse to start.
 ///
 /// Taking over a path a live daemon is bound to is worse than failing: unlinking
@@ -58,14 +107,16 @@ fn default_key_path() -> PathBuf {
 /// simply becomes unreachable by path. What looked like a restart is then two
 /// daemons serving the same ports, and `ig status` only ever shows one of them.
 /// connect(2) is what separates that from the socket a crash left behind -- a
-/// dead one refuses.
+/// dead one refuses. It runs before the lock so that an unusable path, and a
+/// daemon from a build that predates the lock, are both reported for what they
+/// are rather than as a lock nobody can explain.
 ///
 /// The bound socket is 0600 because anything that can reach it can expose ports
 /// and mint enrollment tokens. The default path lives in /tmp, where the umask
 /// would otherwise leave the control plane open to every local user -- which
 /// would make a rather poor showing for a tool whose whole claim is that a port
 /// goes to exactly the peer you name.
-fn bind_control_socket(path: &Path) -> Result<UnixListener> {
+fn bind_control_socket(path: &Path) -> Result<(UnixListener, Claim)> {
     match std::os::unix::net::UnixStream::connect(path) {
         Ok(_) => {
             return Err(Failure::new(
@@ -78,15 +129,13 @@ fn bind_control_socket(path: &Path) -> Result<UnixListener> {
             )
             .into())
         }
-        // Nothing there, or nothing alive behind it.
+        // Nothing there, or nothing alive behind it. The socket is not unlinked
+        // yet: that is the step the lock below has to come before.
         Err(e)
             if matches!(
                 e.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            let _ = std::fs::remove_file(path);
-        }
+            ) => {}
         // The path itself cannot hold a socket -- too long for sockaddr_un, or
         // a component that is not a directory. There is no ambiguity about who
         // holds it to report, and it is the argument that is wrong, so say so
@@ -106,6 +155,10 @@ fn bind_control_socket(path: &Path) -> Result<UnixListener> {
         }
     }
 
+    // From here on this process is the only one that may touch the path.
+    let claim = claim_socket_path(path)?;
+    let _ = std::fs::remove_file(path);
+
     let listener =
         UnixListener::bind(path).with_context(|| format!("failed to bind {}", path.display()))?;
 
@@ -116,7 +169,7 @@ fn bind_control_socket(path: &Path) -> Result<UnixListener> {
             .with_context(|| format!("failed to restrict {}", path.display()))?;
     }
 
-    Ok(listener)
+    Ok((listener, claim))
 }
 
 /// Load the secret key from `path`, or generate one and persist it there.
@@ -608,7 +661,9 @@ pub async fn run(socket_path: &Path, opts: Options) -> Result<()> {
     // keeps the window between "is anyone there" and "I am now there" from
     // spanning the whole of startup. Nothing is accepted until the loop below,
     // so an early client waits rather than talking to a half-built daemon.
-    let listener = bind_control_socket(socket_path)?;
+    // `_claim` is the exclusive hold on this path; it lives as long as the
+    // daemon does, which is the whole of this function.
+    let (listener, _claim) = bind_control_socket(socket_path)?;
 
     let key_path = key_path.unwrap_or_else(default_key_path);
     // Read before the endpoint is built, so a file this build cannot understand
