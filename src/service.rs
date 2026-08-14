@@ -232,17 +232,36 @@ impl Route {
 
     fn matches(&self, host: Option<&str>, path: &str) -> bool {
         if let Some(want) = &self.host {
+            // Host is case-insensitive per RFC 9110, and a mismatch here leaves
+            // as a 404 rather than an error, so a capitalised header was a
+            // routing failure with nothing in it to grep for.
             let got = host.map(|h| h.split(':').next().unwrap_or(h));
-            if got != Some(want.as_str()) {
+            if !got.is_some_and(|got| got.eq_ignore_ascii_case(want)) {
                 return false;
             }
         }
         if let Some(prefix) = &self.prefix {
-            if !path.starts_with(prefix.as_str()) {
+            if !under(prefix, path) {
                 return false;
             }
         }
         true
+    }
+}
+
+/// Does `path` lie under `prefix`?
+///
+/// Segment-aware: `/gitlab` covers `/gitlab` and `/gitlab/issues`, and does not
+/// cover `/gitlabfoo`. A bare `starts_with` reads like a prefix match right up
+/// until `strip_prefix` rewrites `/gitlabfoo` to `/foo` and forwards it -- same
+/// route, different resource, and an upstream asked for something nobody
+/// requested.
+fn under(prefix: &str, path: &str) -> bool {
+    match path.strip_prefix(prefix) {
+        // A prefix that already ends at a separator has consumed the boundary
+        // itself, so anything after it is under it.
+        Some(rest) => rest.is_empty() || rest.starts_with('/') || prefix.ends_with('/'),
+        None => false,
     }
 }
 
@@ -581,8 +600,8 @@ impl ProxyHttp for Gateway {
             if let Some(prefix) = &route.prefix {
                 let path = upstream.uri.path();
                 let rest = path.strip_prefix(prefix.as_str()).unwrap_or(path);
-                // Keep the path absolute: stripping "/gitlab" from "/gitlab" or
-                // from "/gitlabfoo" must not produce a relative or empty target.
+                // Keep the path absolute: stripping "/gitlab" from "/gitlab"
+                // leaves nothing, and an empty target is not a request.
                 let rest = if rest.starts_with('/') {
                     rest.to_string()
                 } else {
@@ -812,6 +831,43 @@ mod tests {
         assert!(r.matches(Some("wiki.local:8080"), "/"));
         assert!(!r.matches(Some("other.local"), "/"));
         assert!(!r.matches(None, "/"));
+    }
+
+    /// Host is case-insensitive per RFC 9110. A mismatch here leaves as a 404,
+    /// so getting this wrong is a routing failure with nothing to grep for.
+    #[test]
+    fn host_route_ignores_case() {
+        let r = route(Some("wiki.local"), None, "wiki.internal:80");
+        assert!(r.matches(Some("WIKI.local"), "/"));
+        assert!(r.matches(Some("Wiki.Local:8080"), "/"));
+
+        // And from the other side: a route declared in capitals matches the
+        // lowercase header a browser actually sends.
+        let r = route(Some("Wiki.Local"), None, "wiki.internal:80");
+        assert!(r.matches(Some("wiki.local"), "/"));
+    }
+
+    /// A prefix is a path prefix, not a string prefix. `/gitlabfoo` used to
+    /// match `/gitlab` and then be rewritten to `/foo` by `strip_prefix` --
+    /// the same route, a different resource, and an upstream handed a request
+    /// nobody made.
+    #[test]
+    fn a_prefix_stops_at_a_segment_boundary() {
+        let r = route(None, Some("/gitlab"), "gitlab.internal:80");
+        assert!(r.matches(None, "/gitlab"));
+        assert!(r.matches(None, "/gitlab/issues/1"));
+        assert!(!r.matches(None, "/gitlabfoo"));
+        assert!(!r.matches(None, "/gitlab-old/x"));
+
+        // A prefix that already ends at a separator has consumed the boundary.
+        let r = route(None, Some("/gitlab/"), "gitlab.internal:80");
+        assert!(r.matches(None, "/gitlab/issues"));
+        assert!(!r.matches(None, "/gitlabfoo"));
+
+        // "/" is under everything, which is what a catch-all route means.
+        let r = route(None, Some("/"), "app.internal:80");
+        assert!(r.matches(None, "/"));
+        assert!(r.matches(None, "/anything/at/all"));
     }
 
     #[test]

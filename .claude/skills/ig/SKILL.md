@@ -252,8 +252,8 @@ unix = "/run/app.sock"              # an HTTP server on a unix socket
 
 | Key | Meaning |
 |---|---|
-| `host` | Match the request's Host header, hostname only. Optional. |
-| `prefix` | Match a path prefix. Optional. |
+| `host` | Match the request's Host header, hostname only, case-insensitive. Optional. |
+| `prefix` | Match a path prefix, at a segment boundary: `/gitlab` covers `/gitlab` and `/gitlab/issues`, not `/gitlabfoo`. Optional. |
 | `upstream` | Where to send it, `host:port`. This or `unix` is required. |
 | `unix` | Send it to an HTTP server on a unix socket instead. |
 | `tls` | Speak TLS to the upstream. |
