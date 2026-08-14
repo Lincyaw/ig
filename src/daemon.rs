@@ -724,7 +724,21 @@ pub async fn run(socket_path: &Path, opts: Options) -> Result<()> {
     info!("listening on {:?}", socket_path);
 
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            // Retry rather than return. Returning ends `run`, which ends the
+            // process, so a transient accept failure -- out of descriptors, a
+            // client gone between connect and accept -- would drop every peer
+            // and every tunnel this daemon is carrying over a condition that
+            // clears on its own. `tunnel::serve_listener` treats the same
+            // failure the same way, and this is the listener whose loss costs
+            // more.
+            Err(e) => {
+                warn!("accept on the control socket failed, retrying: {e}");
+                tokio::time::sleep(crate::tunnel::ACCEPT_RETRY).await;
+                continue;
+            }
+        };
         let daemon = daemon.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_client(stream, daemon).await {

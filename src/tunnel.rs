@@ -20,8 +20,9 @@ pub async fn bind_listener(port: u16) -> Result<TcpListener> {
         .with_context(|| format!("failed to bind {}", addr))
 }
 
-/// How long to wait before accepting again after the listener errors.
-const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+/// How long to wait before accepting again after a listener errors. Shared with
+/// the control socket, which answers the same failure the same way.
+pub const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
 /// Accept loop: forward each connection on `listener` to the peer's port
 pub async fn serve_listener<P>(listener: TcpListener, port: u16, peer: &P) -> Result<()>
