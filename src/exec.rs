@@ -132,8 +132,20 @@ where
     let mut cmd = Command::new(program);
     cmd.args(&base[1..]);
     cmd.args(&req.args);
-    if let Some(dir) = &req.cwd {
-        cmd.current_dir(dir);
+    // Run where the caller asked, else in the daemon user's home rather than
+    // wherever the daemon happens to sit -- a service started by systemd or
+    // launchd inherits `/`, which is a surprising place to land a command.
+    // Mirrors what `ssh host cmd` does. Falls back to the inherited directory
+    // only if HOME is unset.
+    match &req.cwd {
+        Some(dir) => {
+            cmd.current_dir(dir);
+        }
+        None => {
+            if let Some(home) = std::env::var_os("HOME") {
+                cmd.current_dir(home);
+            }
+        }
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -472,6 +484,18 @@ mod tests {
         let (out, _err, code) = run_exec(&["cat"], &[], b"piped in").await;
         assert_eq!(out, b"piped in");
         assert_eq!(code, 0);
+    }
+
+    #[tokio::test]
+    async fn defaults_to_home_when_no_cwd_is_given() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return; // no HOME to default to; nothing to assert
+        };
+        let (out, _err, code) = run_exec(&["pwd"], &[], b"").await;
+        assert_eq!(code, 0);
+        let got = std::fs::canonicalize(String::from_utf8_lossy(&out).trim()).unwrap();
+        let want = std::fs::canonicalize(&home).unwrap();
+        assert_eq!(got, want, "a command with no cwd did not land in $HOME");
     }
 
     #[tokio::test]
