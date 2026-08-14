@@ -414,30 +414,21 @@ impl PeerManager {
                 continue;
             }
 
-            if let Some(holder) = self.find_holder(self.local_for(port), &peer.endpoint_id) {
-                if Self::probe_peer(&holder).await {
-                    // Realistic cause: our own launcher double-issued the
-                    // port number. Be loud, and drop the announcer's
-                    // connection -- it stays enrolled, so fixing the number
-                    // is all it takes to get back in.
-                    let holder_label = Self::label_for(&holder).await;
-                    error!(
-                        "rejected incoming peer {}: port {} already held by connected peer {} (\"{}\")",
-                        peer.endpoint_id,
-                        port,
-                        holder.endpoint_id,
-                        holder_label
-                    );
-                    self.disconnect(&peer.endpoint_id, "port collision").await;
-                    return;
-                }
+            if let Some(holder) = self
+                .holder_in_the_way(self.local_for(port), &peer.endpoint_id)
+                .await
+            {
+                // Realistic cause: our own launcher double-issued the
+                // port number. Be loud, and drop the announcer's
+                // connection -- it stays enrolled, so fixing the number
+                // is all it takes to get back in.
                 let holder_label = Self::label_for(&holder).await;
-                warn!(
-                    "evicting stale peer {} (\"{}\"): port {} reclaimed by {}",
-                    holder.endpoint_id, holder_label, port, peer.endpoint_id
+                error!(
+                    "rejected incoming peer {}: port {} already held by connected peer {} (\"{}\")",
+                    peer.endpoint_id, port, holder.endpoint_id, holder_label
                 );
-                self.disconnect(&holder.endpoint_id, "stale, port reclaimed")
-                    .await;
+                self.disconnect(&peer.endpoint_id, "port collision").await;
+                return;
             }
 
             self.create_binding(peer, port).await;
@@ -489,10 +480,25 @@ impl PeerManager {
         for peer in &peers {
             Self::release_binding(peer, port).await;
         }
+        // The same collision rule an announcement gets. Remapping onto a local
+        // port another peer already holds used to reach `bind_listener` and come
+        // back as a bare "address in use" in the log, which names neither the
+        // peer holding it nor the fact that a stale holder could have been
+        // dropped to make room.
+        let local = self.local_for(port);
         for peer in &peers {
-            if peer.exposed_ports.read().await.contains(&port) {
-                self.create_binding(peer, port).await;
+            if !peer.exposed_ports.read().await.contains(&port) {
+                continue;
             }
+            if let Some(holder) = self.holder_in_the_way(local, &peer.endpoint_id).await {
+                let holder_label = Self::label_for(&holder).await;
+                error!(
+                    "cannot bind peer port {} on local port {}: held by connected peer {} (\"{}\")",
+                    port, local, holder.endpoint_id, holder_label
+                );
+                continue;
+            }
+            self.create_binding(peer, port).await;
         }
     }
 
@@ -530,6 +536,32 @@ impl PeerManager {
                 e.key() != exclude && e.value().bindings.iter().any(|b| b.value().local == local)
             })
             .map(|e| e.value().clone())
+    }
+
+    /// Whether another peer's binding stands in the way of `claimant` taking
+    /// local port `local`, resolving it where that is possible.
+    ///
+    /// `Some(holder)` means the way is blocked by a peer that answered a probe,
+    /// and the caller must not bind; what to do about the claimant is the
+    /// caller's decision, because an announcing peer and an operator's `bind`
+    /// deserve different answers. `None` means the way is clear -- either
+    /// nothing held it, or what held it was stale and has been dropped in this
+    /// same pass.
+    ///
+    /// Callers hold the bind lock.
+    async fn holder_in_the_way(&self, local: u16, claimant: &EndpointId) -> Option<Arc<Peer>> {
+        let holder = self.find_holder(local, claimant)?;
+        if Self::probe_peer(&holder).await {
+            return Some(holder);
+        }
+        let holder_label = Self::label_for(&holder).await;
+        warn!(
+            "evicting stale peer {} (\"{}\"): local port {} reclaimed by {}",
+            holder.endpoint_id, holder_label, local, claimant
+        );
+        self.disconnect(&holder.endpoint_id, "stale, port reclaimed")
+            .await;
+        None
     }
 
     /// Is this peer's connection actually alive? A connection can look
