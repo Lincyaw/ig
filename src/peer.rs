@@ -29,7 +29,7 @@ const ENROLL_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Info about a connected peer
-struct Peer {
+pub(crate) struct Peer {
     endpoint_id: EndpointId,
     /// Label assigned at enrollment (None for peers added by ticket)
     label: RwLock<Option<String>>,
@@ -99,6 +99,10 @@ pub struct PeerManager {
     /// Serializes binding creation/teardown so cross-peer port collision
     /// checks and the binds that follow them are atomic
     bind_lock: Mutex<()>,
+    /// Grantee -> the command it may run over `ig exec`. Default deny: a peer
+    /// not here cannot exec. Behind an `Arc` so the accept loop can hand a clone
+    /// to each per-stream task, the way `grants` and `services` are.
+    exec_grants: Arc<DashMap<EndpointId, Vec<String>>>,
 }
 
 impl PeerManager {
@@ -118,7 +122,65 @@ impl PeerManager {
             services,
             binds: DashMap::new(),
             bind_lock: Mutex::new(()),
+            exec_grants: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Permit `key` to run `command` over `ig exec`, replacing any command it
+    /// had. Parses the key here so a bad one is rejected before it is recorded.
+    pub fn set_exec_grant(&self, key: &str, command: Vec<String>) -> Result<()> {
+        let endpoint_id: EndpointId = key
+            .parse()
+            .map_err(|e| Failure::new(ErrorKind::Invalid, format!("invalid peer key: {e}")))?;
+        self.exec_grants.insert(endpoint_id, command);
+        Ok(())
+    }
+
+    /// Withdraw a peer's permission to exec. Returns whether it had one.
+    pub fn remove_exec_grant(&self, key: &str) -> Result<bool> {
+        let endpoint_id: EndpointId = key
+            .parse()
+            .map_err(|e| Failure::new(ErrorKind::Invalid, format!("invalid peer key: {e}")))?;
+        Ok(self.exec_grants.remove(&endpoint_id).is_some())
+    }
+
+    /// Resolve a connected peer from a full key, a key prefix, or an enrolment
+    /// label. Exec is addressed by peer, so this is where `ig exec <peer>`
+    /// becomes a connection. Ambiguity is an error rather than a guess.
+    pub async fn resolve_connected(&self, spec: &str) -> Result<Arc<Peer>> {
+        let mut matches: Vec<Arc<Peer>> = Vec::new();
+        for entry in self.peers.iter() {
+            let peer = entry.value().clone();
+            let key = peer.endpoint_id.to_string();
+            let label = peer.label.read().await.clone();
+            if key == spec || key.starts_with(spec) || label.as_deref() == Some(spec) {
+                matches.push(peer);
+            }
+        }
+        if matches.len() > 1 {
+            return Err(Failure::new(
+                ErrorKind::Invalid,
+                format!("{spec} matches more than one peer; use a full key"),
+            )
+            .into());
+        }
+        let peer = matches
+            .into_iter()
+            .next()
+            .ok_or_else(|| Failure::new(ErrorKind::NotFound, format!("no peer matches {spec}")))?;
+
+        let connected = {
+            let conn = peer.connection.read().await;
+            conn.as_ref().is_some_and(|c| c.close_reason().is_none())
+        };
+        if !connected {
+            return Err(Failure::new(
+                ErrorKind::Unavailable,
+                format!("peer {} is offline", peer.endpoint_id),
+            )
+            .into());
+        }
+        Ok(peer)
     }
 
     /// Add a peer to the active dial set. If it is already known because it was
@@ -318,9 +380,10 @@ impl PeerManager {
                     let (send, recv) = result?;
                     let grants = manager.grants.clone();
                     let services = manager.services.clone();
+                    let exec_grants = manager.exec_grants.clone();
                     let peer = peer.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = Self::handle_bi_stream(&grants, &services, &peer, send, recv).await {
+                        if let Err(e) = Self::handle_bi_stream(&grants, &services, &exec_grants, &peer, send, recv).await {
                             error!("tunnel error: {}", e);
                         }
                     });
@@ -368,6 +431,7 @@ impl PeerManager {
     async fn handle_bi_stream(
         grants: &Arc<RwLock<Grants>>,
         services: &Arc<Services>,
+        exec_grants: &Arc<DashMap<EndpointId, Vec<String>>>,
         peer: &Arc<Peer>,
         send: iroh::endpoint::SendStream,
         mut recv: iroh::endpoint::RecvStream,
@@ -375,6 +439,22 @@ impl PeerManager {
         let mut buf = [0u8; 2];
         recv.read_exact(&mut buf).await?;
         let port = u16::from_be_bytes(buf);
+
+        // The sentinel is not a port: it means "run my exec command". Intercept
+        // it before the grant/services path, since exec is authorized per peer,
+        // not per port, and never becomes a local listener.
+        if port == crate::exec::SENTINEL_PORT {
+            let Some(command) = exec_grants
+                .get(&peer.endpoint_id)
+                .map(|e| e.value().clone())
+            else {
+                warn!("refused exec from ungranted peer {}", peer.endpoint_id);
+                return Ok(());
+            };
+            info!("exec request from {}", peer.endpoint_id);
+            return crate::exec::serve(&command, send, recv).await;
+        }
+
         // A tunnel is served only for a port granted to this specific peer.
         // The grant is the only gate, whichever way the port is backed.
         if !grants.read().await.allows(port, &peer.endpoint_id) {
@@ -879,6 +959,10 @@ impl PeerManager {
                 label: peer.label.read().await.clone(),
                 online: connected,
                 they_expose: peer.exposed_ports.read().await.clone(),
+                exec: self
+                    .exec_grants
+                    .get(&peer.endpoint_id)
+                    .map(|e| e.value().join(" ")),
             });
         }
         result

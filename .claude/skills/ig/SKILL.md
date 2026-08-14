@@ -46,6 +46,54 @@ Two traps worth naming up front:
   tools that insist on a socket path need their TCP equivalent
   (`DOCKER_HOST=tcp://127.0.0.1:6000`).
 
+## Running a command on a peer (`ig exec`)
+
+Remote command execution without ssh, for an agent to drive. This is *not* a
+backend on a port -- it is addressed by peer. The inside machine grants a peer
+the right to exec; the outside machine runs commands by peer key. Default deny:
+a peer with no grant cannot exec.
+
+```sh
+# inside: let a peer run a command here. Default command is `bash -c`.
+ig exec-grant <outside-key>                 # == --run bash -c
+ig exec-grant <outside-key> --run journalctl -f   # a fixed command instead
+ig exec-revoke <outside-key>                # take it back
+ig peer ls                                  # shows "exec bash -c" beside the peer
+
+# outside: run a command on that peer, stdout/stderr/exit code streamed back
+ig exec <peer> -- 'grep -c MARKER /var/log/app.log'   # one shell string
+echo "$patch" | ig exec <peer> -- 'git -C /srv/app apply'   # stdin forwarded
+ig exec <peer> --cwd /srv/app -- 'ls -la'             # run somewhere specific
+```
+
+`<peer>` is a full key, a key prefix, or an enrolment label -- whatever names a
+connected peer unambiguously. Nothing is a port, and no local listener is ever
+opened: `ig exec` reaches the peer through your own daemon, which proxies it.
+
+The things that trip people up:
+
+- **`bash -c` takes the whole command as one argument.** It reads *one* script
+  string; further words become its `$0, $1, …`, not more command. So
+  `ig exec <peer> -- echo hi there` runs `echo` with no args. Quote it:
+  `ig exec <peer> -- 'echo hi there'`. Granting a program directly instead
+  (`--run journalctl`) appends cleanly: `ig exec <peer> -- -u nginx -f`.
+- **One call is one command; nothing persists.** A `cd` in one call is gone by
+  the next -- pass `--cwd`, or absolute paths.
+- **The exit code is the command's own** (like `ssh host cmd`). Set-up failures
+  (no daemon, no such peer, peer offline, exec not granted to you) print
+  `error:` to stderr first, so an agent can tell them from a command that itself
+  exited with that code.
+- **Streaming just works.** `ig exec <peer> -- 'journalctl -f'` reaches you line
+  by line, and killing the `ig exec` client kills the remote process. The one
+  snag: a non-tty stdout makes many tools block-buffer their output, so wrap
+  them (`stdbuf -oL grep …`, `python -u`) if a stream stalls.
+
+**This is arbitrary remote code execution as the daemon's user.** The grant is
+the gate -- only the granted peer can exec, and only what you granted -- but
+treat it like handing that peer a shell: grant a specific command rather than
+`bash` where you can (`--run journalctl -f`), run the daemon as a restricted
+user, and do not grant a key you would not `ssh` from.
+
 ## Setting it up
 
 Two commands per side, in this order. `ig id` prints a machine's ticket, which
@@ -266,7 +314,7 @@ unmatched request gets a 404.
 
 ### Startup declarations (`--service`)
 
-The same three backends, in one file. `kind` picks which:
+The same backends, in one file. `kind` picks which:
 
 ```toml
 [[service]]
@@ -289,6 +337,9 @@ port = 6000
 path = "/var/run/docker.sock"
 ```
 
+There is no `exec` service kind: exec is granted to a peer, not backed onto a
+port. See "Running a command on a peer" above.
+
 ### Command tree
 
 ```
@@ -306,6 +357,11 @@ ig port expose <port> [--to <key>] [--upstream H:P | --unix P | --routes F]
 ig port unexpose <port> [--to <key>]
 ig port ls                       Exposed ports and what serves each
 ig port bind <port> --local <p>  Land a peer's port elsewhere
+
+ig exec-grant <key> [--run <cmd...>]   Let a peer exec here (default bash -c)
+ig exec-revoke <key>                   Take it back
+ig exec <peer> [--cwd <dir>] -- <cmd...>
+                                 Run a command on a peer that granted you exec
 
 ig send <file>                   Offer one file; prints a ticket, serves until ^C
 ig recv <ticket> [-o <path>]     Fetch the file a ticket names

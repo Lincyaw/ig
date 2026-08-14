@@ -44,8 +44,9 @@ exit code (`Internal` if nothing tagged it). The daemon classifies once and the
 client agrees — never re-derive a kind from message text.
 
 No `unwrap()`/`expect()` in the CLI, network, or peer paths — `client.rs`,
-`peer.rs`, `grants.rs`, `tunnel.rs`, `protocol.rs`, `autostart.rs`, `upgrade.rs`
-and `schema.rs` have none, and new code there should keep it that way. The
+`peer.rs`, `grants.rs`, `tunnel.rs`, `exec.rs`, `protocol.rs`, `autostart.rs`,
+`upgrade.rs` and `schema.rs` have none, and new code there should keep it that
+way. The
 exceptions are deliberate and narrow: `Mutex`/`RwLock` poison propagation in
 `service.rs` and `enroll.rs`, and one static tracing directive in `main.rs`.
 Two `expect()`s in `service.rs::upstream_peer` encode invariants held by

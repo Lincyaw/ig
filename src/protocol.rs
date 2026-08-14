@@ -62,6 +62,31 @@ pub enum Request {
     GrantToken {
         label: String,
     },
+    /// Permit `key` to run `command` over `ig exec`. Replaces any command that
+    /// peer already had. Default deny: a peer not granted cannot exec.
+    ExecGrant {
+        key: String,
+        command: Vec<String>,
+        dry_run: bool,
+    },
+    /// Withdraw a peer's permission to exec.
+    ExecRevoke {
+        key: String,
+        dry_run: bool,
+    },
+    /// Run a command on a connected peer and stream its stdio back. Unlike
+    /// every other request this does not get a single JSON reply: the daemon
+    /// answers one `Response` line (the `Done` ack, or an `Error`), and on the
+    /// ack the same connection carries the exec byte stream -- stdin up,
+    /// stdout/stderr/exit down.
+    Exec {
+        /// The peer to run on: a full key, a key prefix, or an enrolment label.
+        peer: String,
+        /// Appended to the command the peer's exec grant declared.
+        args: Vec<String>,
+        /// Directory to run in on the peer.
+        cwd: Option<String>,
+    },
     /// Pin a peer's key under a label without a token (host-attested)
     Pin {
         key: String,
@@ -241,6 +266,10 @@ pub struct PeerInfo {
     pub online: bool,
     /// Ports this peer exposes to us
     pub they_expose: Vec<u16>,
+    /// The command this peer may run over `ig exec`, if we granted it one.
+    /// A human summary ("bash -c"), not a parsing target.
+    #[serde(default)]
+    pub exec: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -1032,7 +1032,6 @@ mod tests {
                 },
             )
             .unwrap();
-
         assert_eq!(services.describe(80), "http (1 route)");
         assert_eq!(services.describe(81), "http (2 routes)");
         assert_eq!(services.describe(5432), "tcp db.internal:5432");

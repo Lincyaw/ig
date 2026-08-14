@@ -9,6 +9,7 @@ mod autostart;
 mod client;
 mod daemon;
 mod enroll;
+mod exec;
 mod grants;
 mod peer;
 mod protocol;
@@ -96,6 +97,52 @@ pub enum Command {
     Port {
         #[command(subcommand)]
         cmd: PortCmd,
+    },
+
+    /// Run a command on a peer that granted you exec, streaming its stdout,
+    /// stderr and exit code back. One call is one command; nothing persists
+    /// between calls, so pass --cwd rather than relying on a prior cd.
+    Exec {
+        /// The peer to run on: a full key, a key prefix, or an enrolment label
+        peer: String,
+        /// Directory to run in on the peer
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+        /// Args to pass, after `--`. Appended to the command the peer granted.
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARG"
+        )]
+        args: Vec<String>,
+    },
+
+    /// Let a peer run a command here, over its `ig exec`. Default deny -- a peer
+    /// with no grant cannot exec. Addressed by peer key, not a port.
+    ExecGrant {
+        /// The peer's key to permit
+        key: String,
+        /// The command it may run; the caller's args are appended. After `--`.
+        /// Defaults to `bash -c`, so the caller passes one shell string.
+        #[arg(
+            long = "run",
+            value_name = "CMD",
+            num_args = 1..,
+            allow_hyphen_values = true
+        )]
+        run: Vec<String>,
+        /// Report what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Withdraw a peer's permission to exec here
+    ExecRevoke {
+        /// The peer's key
+        key: String,
+        /// Report what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Autostart: keep the daemon running under systemd or launchd
@@ -441,6 +488,14 @@ async fn run(cli: Cli) -> Result<i32> {
             AutostartCmd::Status => autostart::status(cli.format),
         },
         Command::Upgrade { dry_run } => upgrade::run(dry_run, cli.format).await,
+
+        // Streams bytes rather than exchanging one request/response, so it does
+        // not render like the control-socket commands below. It still talks to
+        // the daemon over the control socket, which then proxies to the peer.
+        Command::Exec { peer, cwd, args } => {
+            init_logging(cli.quiet);
+            exec::run(&cli.socket, peer, cwd, args).await
+        }
 
         other => client::run(&cli.socket, other, cli.format, cli.quiet).await,
     }

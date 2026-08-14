@@ -29,8 +29,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Bumped when a field changes meaning. A daemon that meets a newer file stops
-/// rather than guessing at it and writing the guess back.
-const VERSION: u32 = 1;
+/// rather than guessing at it and writing the guess back. v2 added
+/// `exec_grants`: an older build silently drops fields it does not know and
+/// writes the loss back, so it must refuse a v2 file rather than eat the exec
+/// grants on the next save.
+const VERSION: u32 = 2;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct State {
@@ -52,6 +55,12 @@ pub struct State {
     /// Announced port -> the local port it is remapped onto.
     #[serde(default)]
     pub binds: BTreeMap<u16, u16>,
+    /// Grantee key -> the command that peer may run over `ig exec`. Keyed by
+    /// the peer, not a port: exec is a capability granted to a peer, and unlike
+    /// a forward it never becomes a local listener. Default deny -- a peer not
+    /// named here cannot exec.
+    #[serde(default)]
+    pub exec_grants: BTreeMap<String, Vec<String>>,
 }
 
 impl State {
@@ -60,6 +69,7 @@ impl State {
             && self.grants.is_empty()
             && self.services.is_empty()
             && self.binds.is_empty()
+            && self.exec_grants.is_empty()
     }
 
     /// Record that this daemon should actively dial `peer`.
@@ -108,10 +118,22 @@ impl State {
         }
     }
 
+    /// Record that `grantee` may run `command` over `ig exec`, replacing any
+    /// command it had.
+    pub fn exec_grant(&mut self, grantee: &str, command: Vec<String>) {
+        self.exec_grants.insert(grantee.to_string(), command);
+    }
+
+    /// Withdraw a peer's permission to exec.
+    pub fn exec_revoke(&mut self, grantee: &str) {
+        self.exec_grants.remove(grantee);
+    }
+
     /// Forget every persistent declaration attached to `peer`, for `peer rm`.
     pub fn forget_peer(&mut self, peer: &str) {
         self.dial_peers.remove(peer);
         self.revoke_grantee(peer);
+        self.exec_grants.remove(peer);
     }
 
     /// Record where an announced port should land, or forget the remap.
@@ -308,6 +330,7 @@ mod tests {
         state.dial_peer("def");
         state.grant(22, &["abc".into()], Some(&tcp("a:1")));
         state.grant(80, &["abc".into(), "def".into()], Some(&tcp("b:1")));
+        state.exec_grant("abc", vec!["bash".into(), "-c".into()]);
 
         state.forget_peer("abc");
 
@@ -315,6 +338,26 @@ mod tests {
         assert!(!state.services.contains_key(&22), "22 was abc's alone");
         assert!(state.services.contains_key(&80), "80 is still def's");
         assert_eq!(state.grants, [(80, "def".to_string())].into());
+        assert!(
+            !state.exec_grants.contains_key("abc"),
+            "exec grant outlived the peer"
+        );
+    }
+
+    #[test]
+    fn exec_grants_round_trip_and_revoke() {
+        let (_dir, store) = store();
+        let mut state = State::default();
+        state.exec_grant("abc", vec!["bash".into(), "-c".into()]);
+        store.save(&state).unwrap();
+        assert_eq!(
+            store.load().unwrap().exec_grants.get("abc"),
+            Some(&vec!["bash".to_string(), "-c".to_string()])
+        );
+
+        state.exec_revoke("abc");
+        assert!(state.exec_grants.is_empty());
+        assert!(state.is_empty());
     }
 
     #[test]

@@ -81,6 +81,19 @@ fn build_request(command: Command) -> Result<Request> {
             PeerCmd::Token { label } => Request::GrantToken { label },
         },
 
+        // Default the command to `bash -c`, so `ig exec-grant KEY` alone is
+        // enough and the caller passes one shell string.
+        Command::ExecGrant { key, run, dry_run } => Request::ExecGrant {
+            key,
+            command: if run.is_empty() {
+                vec!["bash".into(), "-c".into()]
+            } else {
+                run
+            },
+            dry_run,
+        },
+        Command::ExecRevoke { key, dry_run } => Request::ExecRevoke { key, dry_run },
+
         Command::Port { cmd } => match cmd {
             PortCmd::Expose {
                 port,
@@ -126,6 +139,7 @@ fn build_request(command: Command) -> Result<Request> {
         | Command::Completion { .. }
         | Command::Autostart { .. }
         | Command::Upgrade { .. }
+        | Command::Exec { .. }
         | Command::Send { .. }
         | Command::Recv { .. } => {
             unreachable!("handled before reaching the client")
@@ -277,12 +291,17 @@ fn text_view(info: &ListInfo, view: ListView) -> String {
                     .collect::<Vec<_>>()
                     .join(",")
             };
+            let exec = match &p.exec {
+                Some(cmd) => format!(", exec {cmd}"),
+                None => String::new(),
+            };
             out.push_str(&format!(
-                "  {}  {:<10}  {:<7}  exposes {}\n",
+                "  {}  {:<10}  {:<7}  exposes {}{}\n",
                 short(&p.key),
                 p.label.as_deref().unwrap_or("-"),
                 if p.online { "online" } else { "offline" },
-                ports
+                ports,
+                exec
             ));
         }
     }

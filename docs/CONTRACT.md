@@ -10,7 +10,9 @@ Diffing it between releases is the cheapest way to catch a breaking change.
 ## Streams
 
 - **stdout carries results only.** Values (`ig id`, `ig peer token`) and listings
-  (`ig status`, `ig peer ls`, `ig port ls`).
+  (`ig status`, `ig peer ls`, `ig port ls`). `ig exec` streams the remote
+  command's own stdout here, byte for byte and unbuffered, and its stderr to
+  stderr -- the two stay separate.
 - **stderr carries everything else.** Status summaries, warnings, errors, and
   the daemon's logs.
 - A command whose result is an *action* rather than a value writes **nothing** to
@@ -43,6 +45,14 @@ The daemon classifies each failure once and the client maps it; callers never
 need to match on the message text. Messages are for humans and may be reworded
 in a patch release.
 
+`ig exec` is the one exception, by design: it passes the *remote command's* exit
+status through as its own (0-255, or 128+signal when a signal killed it), the
+way `ssh host cmd` does, so a caller can branch on what the command returned.
+The table above still governs failures to set up the call -- no daemon (7), no
+such peer (3), the peer offline (7), exec not granted to you there (4) -- and
+those always print `error:` to stderr before any command output, which is how a
+caller tells an `ig`-level 4 from a command that itself exited 4.
+
 ## Output formats
 
 `--format text` (default) is for a person. `--format json` is the parsing
@@ -65,11 +75,14 @@ contract. `IG_FORMAT=json` sets it for a whole session.
 Object shapes:
 
 ```jsonc
-// peers[]
-{"key": "<64 hex>", "label": "vm" | null, "online": true, "they_expose": [3001]}
+// peers[]  -- exec is the command we granted this peer, or null; a summary,
+//             not a parsing target
+{"key": "<64 hex>", "label": "vm" | null, "online": true, "they_expose": [3001],
+ "exec": "bash -c" | null}
 
 // exposed[]  -- backend is a human summary, not a parsing target;
-//               use the exit code and `ok` for control flow
+//               use the exit code and `ok` for control flow.
+//               e.g. "tcp db.internal:5432", "unix /run/docker.sock"
 {"port": 5432, "backend": "tcp db.internal:5432"}
 
 // grants[]   -- one row per (port, grantee)
@@ -92,9 +105,15 @@ No command prompts or reads stdin, in any mode. Everything an operation needs is
 expressible as a flag, so a single call always completes it. `--no-input` is
 accepted so a script can assert this, and is reserved against any future prompt.
 
+`ig exec` is the exception, and not a prompt: it forwards its stdin to the
+remote command as data, the way `ssh host cmd` does, and closing it reaches the
+command as EOF. It never prompts; a caller with nothing to send closes stdin (or
+redirects from `/dev/null`).
+
 `--dry-run` is available on every mutating command: `peer add`, `peer rm`,
-`peer pin`, `port expose`, `port unexpose`, `port bind`, `autostart install`,
-`autostart uninstall`, `autostart restart`, and `upgrade`. It validates
+`peer pin`, `port expose`, `port unexpose`, `port bind`, `exec-grant`,
+`exec-revoke`, `autostart install`, `autostart uninstall`, `autostart restart`,
+and `upgrade`. It validates
 everything the real call would -- unparseable keys, invalid route tables,
 missing grantees -- reports what would change, and changes nothing. A dry run
 that would have succeeded exits 0 and sets `"dry_run": true` in JSON output.

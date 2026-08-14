@@ -15,10 +15,14 @@ use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{copy_bidirectional, join, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
+
+use crate::exec::ExecRequest;
+use crate::tunnel::PeerConnection;
 
 pub struct Daemon {
     /// The iroh endpoint
@@ -337,6 +341,11 @@ impl Daemon {
                 Err(e) => warn!("dropping unreadable dial peer {peer}: {e}"),
             }
         }
+        for (key, command) in record.exec_grants {
+            if let Err(e) = self.peers.set_exec_grant(&key, command) {
+                warn!("dropping unreadable exec grant for {key}: {e}");
+            }
+        }
         Ok(())
     }
 
@@ -613,6 +622,61 @@ impl Daemon {
             }
             Request::Ticket => Response::Ticket(self.ticket()),
             Request::GrantToken { label } => Response::Token(self.tokens.mint(label)),
+
+            Request::ExecGrant {
+                key,
+                command,
+                dry_run,
+            } => {
+                if command.is_empty() || command[0].is_empty() {
+                    return Response::error(
+                        Failure::new(ErrorKind::Invalid, "exec grant needs a command").into(),
+                    );
+                }
+                if let Err(e) = parse_key(&key) {
+                    return Response::error(e);
+                }
+                let summary = format!("allow {key} to exec `{}`", command.join(" "));
+                if dry_run {
+                    return Response::done(true, summary);
+                }
+                if let Err(e) = self.peers.set_exec_grant(&key, command.clone()) {
+                    return Response::error(e);
+                }
+                if let Err(e) = self.remember(|s| s.exec_grant(&key, command)).await {
+                    return Response::error(e);
+                }
+                Response::done(false, summary)
+            }
+
+            Request::ExecRevoke { key, dry_run } => {
+                if let Err(e) = parse_key(&key) {
+                    return Response::error(e);
+                }
+                if dry_run {
+                    return Response::done(true, format!("revoke exec from {key}"));
+                }
+                let had = match self.peers.remove_exec_grant(&key) {
+                    Ok(had) => had,
+                    Err(e) => return Response::error(e),
+                };
+                if let Err(e) = self.remember(|s| s.exec_revoke(&key)).await {
+                    return Response::error(e);
+                }
+                let detail = if had {
+                    format!("revoked exec from {key}")
+                } else {
+                    format!("{key} had no exec grant")
+                };
+                Response::done(false, detail)
+            }
+
+            // Exec is a stream, not a single reply; handle_client intercepts it
+            // before this point. Reaching here means a caller sent it on the
+            // plain request path, which cannot carry the byte stream.
+            Request::Exec { .. } => Response::error(
+                Failure::new(ErrorKind::Internal, "exec must be run through `ig exec`").into(),
+            ),
         }
     }
 }
@@ -763,12 +827,67 @@ async fn handle_client(stream: UnixStream, daemon: Arc<Daemon>) -> Result<()> {
     reader.read_line(&mut line).await?;
     let request: Request = serde_json::from_str(&line)?;
 
+    // Exec is the one request with no single reply: on success this same
+    // connection becomes the raw exec byte stream, which the daemon proxies to
+    // a sentinel stream on the peer. Everything else is one request, one line.
+    if let Request::Exec { peer, args, cwd } = request {
+        return proxy_exec(reader, writer, &daemon, peer, args, cwd).await;
+    }
+
     let response = daemon.handle_request(request).await;
     let response_json = serde_json::to_string(&response)?;
 
     writer.write_all(response_json.as_bytes()).await?;
     writer.write_all(b"\n").await?;
 
+    Ok(())
+}
+
+/// Bridge an `ig exec` client to the peer's exec handler. Answers one Response
+/// line -- Error if the stream cannot be set up, Done once it is -- and on Done
+/// copies bytes both ways until either end closes. The BufReader may already
+/// hold stdin the client sent ahead of the ack; copy_bidirectional reads that
+/// buffer first, so nothing is lost.
+async fn proxy_exec(
+    reader: BufReader<OwnedReadHalf>,
+    mut writer: OwnedWriteHalf,
+    daemon: &Arc<Daemon>,
+    peer: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+) -> Result<()> {
+    async fn reply_error(writer: &mut OwnedWriteHalf, err: anyhow::Error) -> Result<()> {
+        let json = serde_json::to_string(&Response::error(err))?;
+        writer.write_all(json.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    let peer = match daemon.peers.resolve_connected(&peer).await {
+        Ok(peer) => peer,
+        Err(e) => return reply_error(&mut writer, e).await,
+    };
+    let (mut send, recv) = match peer.open_tunnel(crate::exec::SENTINEL_PORT).await {
+        Ok(halves) => halves,
+        Err(e) => return reply_error(&mut writer, e).await,
+    };
+    // The header the peer's serve reads first. Written here, from the request,
+    // so the client only has to speak stdin and read output.
+    if let Err(e) = crate::exec::write_request(&mut send, &ExecRequest { args, cwd }).await {
+        return reply_error(&mut writer, e).await;
+    }
+
+    let ack = serde_json::to_string(&Response::done(false, String::new()))?;
+    writer.write_all(ack.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+
+    let mut client = join(reader, writer);
+    let mut remote = join(recv, send);
+    // A reset either way is how a client or peer hangs up; not the daemon's
+    // problem, and the peer's KillGroup guard reaps the child regardless.
+    let _ = copy_bidirectional(&mut client, &mut remote).await;
     Ok(())
 }
 
