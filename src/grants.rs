@@ -1,4 +1,4 @@
-//! Directed grants - (port) -> grantee, per ADR 0001.
+//! Directed grants - (port) -> grantee.
 //!
 //! A grant says: this daemon exposes `port` to `grantee`, and to no one
 //! else. Default deny -- no grant, no access. Each peer is announced only

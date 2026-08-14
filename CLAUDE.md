@@ -111,6 +111,5 @@ Releases, when asked: bump `Cargo.toml`, then commit `release: X.Y.Z` with a
 body justifying the semver choice against `docs/CONTRACT.md`. Never push tags —
 that triggers the release workflow, which is the maintainer's call.
 
-Stale names and dead references (`iroh-gate`, `pai-sho`, the missing
-`docs/adr/0001-*` cited in `grants.rs`) can be fixed in passing when already
-editing nearby.
+Stale names and dead references (`iroh-gate`, `pai-sho`) can be fixed in passing
+when already editing nearby.
