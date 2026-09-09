@@ -52,7 +52,10 @@ where
         let peer = peer.clone();
         tokio::spawn(async move {
             match peer.open_tunnel(port).await {
-                Ok((send, recv)) => forward_bidirectional(stream, join(recv, send)).await,
+                Ok((send, recv)) => {
+                    let _open = peer.track();
+                    forward_bidirectional(stream, join(recv, send)).await
+                }
                 Err(e) => error!("failed to open tunnel to peer for port {}: {}", port, e),
             }
         });
@@ -110,7 +113,10 @@ where
 {
     let mut local = local;
     let mut remote = remote;
-    match tokio::io::copy_bidirectional(&mut local, &mut remote).await {
+    // 64K each way rather than tokio's 8K default: with the stream window
+    // sized for a long path, an 8K copy buffer is the next thing in the way.
+    const BUF: usize = 64 * 1024;
+    match tokio::io::copy_bidirectional_with_sizes(&mut local, &mut remote, BUF, BUF).await {
         Ok((up, down)) => debug!("tunnel closed after {up} up, {down} down"),
         // A reset is how a great many clients hang up; it is not the daemon's
         // problem, and logging it as an error would bury the ones that are.
@@ -120,12 +126,18 @@ where
 
 /// Trait for opening tunnels to a peer
 pub trait PeerConnection: Send + Sync {
+    /// Held for as long as a tunnel opened here is carrying bytes, so the
+    /// peer can count what is live. `()` for a peer that does not care.
+    type Guard: Send;
+
     fn open_tunnel(
         &self,
         port: u16,
     ) -> impl std::future::Future<
         Output = Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)>,
     > + Send;
+
+    fn track(&self) -> Self::Guard;
 }
 
 #[cfg(test)]

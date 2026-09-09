@@ -24,11 +24,16 @@ against a real daemon. Nothing needs the network or a fixed port, and it takes
 about three seconds, so there is no separate manual pass to remember.
 
 What no test covers: a byte crossing a tunnel. Routing, Host rewriting,
-keep-alive, tcp/unix forwarding and cross-peer port collisions are only
-exercised as their own units. Touching `service.rs` routing or `tunnel.rs` means
-trying it by hand against two daemons — and prefer adding to `tunnel.rs`'s tests
-over `cli.rs`, since both sides of the copy loop are generic so an in-memory
-pipe can stand in for QUIC. See `tests/README.md` for why it is this way.
+keep-alive, tcp/unix forwarding, cross-peer port collisions, probing and
+reconnection are only exercised as their own units. Touching `service.rs`
+routing, `tunnel.rs`, or the connection loop in `peer.rs` means trying it by
+hand against two daemons — and prefer adding to `tunnel.rs`'s tests over
+`cli.rs`, since both sides of the copy loop are generic so an in-memory pipe
+can stand in for QUIC. See `tests/README.md` for why it is this way. After
+touching reconnection, probing, or the transport config, run `tests/netem.sh`
+(two daemons in a private netns under `tc netem`, no root needed, four
+minutes) and compare its table with the last run; it is what found the probe
+deadlock, the stream cap, and the reconnect storm.
 
 ## Error handling drives the exit code
 
@@ -59,10 +64,13 @@ Two `expect()`s in `service.rs::upstream_peer` encode invariants held by
   that edits it. Startup declarations (`-e`, `--service`, `--bind`) go to the
   live tables and never to the record, so dropping `-e 22` from a unit file
   drops the port, and a `--service` file wins for that run without overwriting
-  what the socket had declared. Do not reintroduce a `snapshot()` that derives
-  the record from the live grant/service/bind tables: those hold the overlay
-  too, nothing in them says which is which, and the first `expose` after boot
-  then adopts the whole unit file. Three tests in `tests/cli.rs` pin this; each
+  what the socket had declared. The one indirect writer is
+  `Daemon::apply_enrollments`: an invite's grants were declared over the
+  socket and only their grantee was unknown, so they are recorded when the
+  invited peer enrolls. Nothing else may reach `remember`. Do not reintroduce
+  a `snapshot()` that derives the record from the live grant/service/bind
+  tables: those hold the overlay too, nothing in them says which is which, and
+  the first `serve` after boot then adopts the whole unit file. Three tests in `tests/cli.rs` pin this; each
   one makes a socket mutation during the overlay run, because without one the
   daemon never saves anything and a leak looks exactly like no leak.
 - **File modes are asserted in tests.** Key, `<key>.state.json`,
@@ -77,7 +85,7 @@ Two `expect()`s in `service.rs::upstream_peer` encode invariants held by
 - **No Windows support, by design** — AF_UNIX control socket, unix sockets as a
   backend kind, SIGPIPE through libc. Release targets are linux-gnu x86_64 and
   both macOS arches.
-- `build.rs` exports `IG_TARGET` so `ig upgrade` can only request the release
+- `build.rs` exports `IG_TARGET` so `ig update` can only request the release
   asset for its own triple.
 
 ## The CLI is a contract
@@ -97,6 +105,11 @@ so it cannot drift — leave it that way.
 When the CLI surface changes, update `.claude/skills/ig/SKILL.md` in the same
 change so the usage skill does not document flags that no longer exist.
 
+The command vocabulary follows tailscale where it fits (`up`, `down`, `status`,
+`ping`, `netcheck`, `serve`, `update`), and `invite`/`join` is the pairing
+flow; `ig peer` is the manual path. Do not add a second spelling of any of
+these.
+
 ## Conventions
 
 Comments and commit bodies are rationale-first prose: module `//!` headers
@@ -105,7 +118,7 @@ prevent. Match that register rather than narrating what the code does.
 
 Commits are conventional, lowercase, imperative, no scopes — `feat:`, `fix:`,
 `docs:`, `ci:`, `refactor!:` for breaking. The subject is a declarative sentence
-("fix: autostart install must replace a running daemon"), and the body explains
+("fix: ig up must replace a running daemon"), and the body explains
 the failure, why it mattered, and how it was found.
 
 Releases, when asked: bump `Cargo.toml`, commit `release: X.Y.Z` with a body

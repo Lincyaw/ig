@@ -52,6 +52,11 @@ libc = "0.2"
 iroh-blobs = "0.99"
 n0-future = "0.3"
 
+# The invite string: iroh's ticket format (prefix + base32) over postcard,
+# both already in the tree through iroh-blobs.
+iroh-tickets = "0.4"
+postcard = { version = "1", features = ["alloc"] }
+
 [profile.release]
 lto = true
 strip = true

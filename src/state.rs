@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 /// `exec_grants`: an older build silently drops fields it does not know and
 /// writes the loss back, so it must refuse a v2 file rather than eat the exec
 /// grants on the next save.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct State {
@@ -61,6 +61,12 @@ pub struct State {
     /// named here cannot exec.
     #[serde(default)]
     pub exec_grants: BTreeMap<String, Vec<String>>,
+    /// Peer key -> the addresses an invite said it could be reached at. A
+    /// head start for the dial, kept because without it a restart on a
+    /// network with no way to the public lookup -- a LAN, an air gap -- has
+    /// no way back to a peer it was talking to a moment ago.
+    #[serde(default)]
+    pub known_addrs: BTreeMap<String, iroh::EndpointAddr>,
 }
 
 impl State {
@@ -70,11 +76,17 @@ impl State {
             && self.services.is_empty()
             && self.binds.is_empty()
             && self.exec_grants.is_empty()
+            && self.known_addrs.is_empty()
     }
 
     /// Record that this daemon should actively dial `peer`.
     pub fn dial_peer(&mut self, peer: &str) {
         self.dial_peers.insert(peer.to_string());
+    }
+
+    /// Record where an invite said `addr.id` can be reached.
+    pub fn know_addr(&mut self, addr: iroh::EndpointAddr) {
+        self.known_addrs.insert(addr.id.to_string(), addr);
     }
 
     /// Record a grant, and the backend it was declared with if any.
@@ -134,6 +146,7 @@ impl State {
         self.dial_peers.remove(peer);
         self.revoke_grantee(peer);
         self.exec_grants.remove(peer);
+        self.known_addrs.remove(peer);
     }
 
     /// Record where an announced port should land, or forget the remap.

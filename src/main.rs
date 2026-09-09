@@ -78,25 +78,143 @@ struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Start the daemon
+    /// Run the daemon in the foreground. `ig up` runs it under the platform's
+    /// supervisor instead; this is what the supervisor runs.
     Daemon(Box<DaemonArgs>),
 
-    /// Print this daemon's endpoint id, which is what peers dial
+    /// Start the daemon under systemd or launchd and keep it running across
+    /// logins and reboots. Everything after `--` is passed to `ig daemon`.
+    Up {
+        /// Arguments for the supervised `ig daemon`, after `--`
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "DAEMON_ARG"
+        )]
+        args: Vec<String>,
+        /// Print the unit that would be written, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Stop the supervised daemon and remove its unit
+    Down {
+        /// Report what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Restart the supervised daemon, to pick up an update or a changed
+    /// --service file
+    Restart {
+        /// Report what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Print this daemon's key, which is what peers dial and what grants name
     Id,
 
-    /// Show peers, exposed ports, and local bindings
+    /// Everything at a glance: this daemon's relay and addresses, each peer with
+    /// its path, latency, traffic and open tunnels, the ports served here, and
+    /// where peers' ports land locally
     Status,
 
-    /// Peers: who may talk to this daemon
+    /// Round-trip a probe through a connected peer's daemon and report the path
+    /// it took
+    Ping {
+        /// The peer: a full key, a key prefix, or an enrolment label
+        peer: String,
+        /// How many probes to send, one per second
+        #[arg(short = 'c', long, default_value_t = 1, value_name = "N")]
+        count: u32,
+    },
+
+    /// What this daemon knows about its network: relay, public address, NAT
+    /// behaviour, latency to each relay
+    Netcheck,
+
+    /// Mint an invite: one string that lets another machine join this daemon,
+    /// with the ports and permissions it should get. Valid for five minutes,
+    /// single use, and voided by a restart.
+    Invite {
+        /// Name the joining peer is pinned under
+        #[arg(long)]
+        label: String,
+        /// Port(s) served here to grant it (repeat or comma-separate). Declare
+        /// what serves each with `ig serve` first, or later.
+        #[arg(short = 'p', long = "port", value_delimiter = ',', value_name = "PORT")]
+        ports: Vec<u16>,
+        /// Also let it run a command here over `ig exec`. With no command,
+        /// `bash -c`.
+        #[arg(long, num_args = 0.., value_name = "CMD")]
+        exec: Option<Vec<String>>,
+    },
+
+    /// Join the daemon an invite names: dial it, present the token, keep
+    /// reconnecting. Its granted ports then appear on localhost here.
+    Join {
+        /// The invite, as `ig invite` printed it
+        invite: String,
+        /// Validate without changing state
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Peers by hand: list, dial by key, remove, pin, or mint a bare token
     Peer {
         #[command(subcommand)]
         cmd: PeerCmd,
     },
 
-    /// Ports: what this daemon serves, and where a peer's ports land locally
-    Port {
-        #[command(subcommand)]
-        cmd: PortCmd,
+    /// Grant a port to peers and declare what serves it. With no port, list
+    /// what is served.
+    Serve {
+        /// The port as peers will see it
+        port: Option<u16>,
+        /// Peer key(s) to grant to; defaults to every known peer
+        #[arg(long = "to", value_name = "KEY")]
+        to: Vec<String>,
+        /// Serve it by forwarding to any host:port this machine can reach
+        #[arg(long, group = "backend", value_name = "HOST:PORT")]
+        upstream: Option<String>,
+        /// Serve it by forwarding to a Unix socket on this machine
+        #[arg(long, group = "backend", value_name = "PATH")]
+        unix: Option<PathBuf>,
+        /// Serve it by reverse-proxying, using the [[route]] table in FILE
+        #[arg(long, group = "backend", value_name = "FILE")]
+        routes: Option<PathBuf>,
+        /// Report what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Stop serving a port to peers. Revoking the last grant retires its
+    /// backend too.
+    Unserve {
+        port: u16,
+        /// Revoke only this peer's grant; defaults to every grant for the port
+        #[arg(long = "to", value_name = "KEY")]
+        to: Option<String>,
+        /// Report what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Land a peer's port on a different local port, for when the number it
+    /// announced is already taken here
+    Bind {
+        /// The port as the peer announces it
+        port: u16,
+        /// Local port to listen on; 0 asks the OS for any free port
+        #[arg(long, required_unless_present = "clear")]
+        local: Option<u16>,
+        /// Drop the remap and go back to binding the announced port
+        #[arg(long, conflicts_with = "local")]
+        clear: bool,
+        /// Report what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Run a command on a peer that granted you exec, streaming its stdout,
@@ -125,10 +243,10 @@ pub enum Command {
         /// The command it may run; the caller's args are appended. After `--`.
         /// Defaults to `bash -c`, so the caller passes one shell string.
         #[arg(
-            long = "run",
-            value_name = "CMD",
+            long,
             num_args = 1..,
-            allow_hyphen_values = true
+            allow_hyphen_values = true,
+            value_name = "CMD"
         )]
         run: Vec<String>,
         /// Report what would change, and change nothing
@@ -143,12 +261,6 @@ pub enum Command {
         /// Report what would change, and change nothing
         #[arg(long)]
         dry_run: bool,
-    },
-
-    /// Autostart: keep the daemon running under systemd or launchd
-    Autostart {
-        #[command(subcommand)]
-        cmd: AutostartCmd,
     },
 
     /// Offer one file to whoever holds the ticket this prints, and keep offering
@@ -180,8 +292,9 @@ pub enum Command {
         dry_run: bool,
     },
 
-    /// Replace this binary with the latest release
-    Upgrade {
+    /// Replace this binary with the latest release. A running daemon keeps
+    /// the old code until `ig restart`.
+    Update {
         /// Report what is available, and change nothing
         #[arg(long)]
         dry_run: bool,
@@ -195,39 +308,6 @@ pub enum Command {
     },
 }
 
-#[derive(Subcommand)]
-pub enum AutostartCmd {
-    /// Write the unit for this platform, then start it and enable it at login.
-    /// Everything after `--` is passed to `ig daemon`.
-    Install {
-        /// Arguments for the supervised `ig daemon`, after `--`
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "DAEMON_ARGS"
-        )]
-        args: Vec<String>,
-        /// Print the unit that would be written, and change nothing
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Stop it, disable it, and delete the unit
-    Uninstall {
-        /// Report what would change, and change nothing
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Restart the supervised daemon, to pick up an upgrade or a changed
-    /// --service file
-    Restart {
-        /// Report what would change, and change nothing
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Where the unit is, and whether it is running
-    Status,
-}
-
 #[derive(Parser)]
 pub struct DaemonArgs {
     /// Where ports with no declared service forward to
@@ -236,7 +316,7 @@ pub struct DaemonArgs {
     /// Add peer(s) on startup
     #[arg(short = 'a', long = "add", value_name = "TICKET")]
     pub peers: Vec<String>,
-    /// Expose port(s) to the --add peers on startup (repeat or comma-separate)
+    /// Serve port(s) to the --add peers on startup (repeat or comma-separate)
     #[arg(
         short = 'e',
         long = "expose",
@@ -258,21 +338,24 @@ pub struct DaemonArgs {
     #[arg(long, value_name = "TOKEN")]
     pub enroll: Option<String>,
     /// Bind a peer's port to a different local port, as REMOTE:LOCAL
-    /// (repeatable). Same as `ig port bind`, applied at startup.
+    /// (repeatable). Same as `ig bind`, applied at startup.
     #[arg(long = "bind", value_name = "REMOTE:LOCAL", value_parser = parse_bind)]
     pub binds: Vec<(u16, u16)>,
-    /// Declare what exposed ports are backed by, from a TOML file (repeatable)
+    /// Declare what served ports are backed by, from a TOML file (repeatable)
     #[arg(long = "service", value_name = "FILE")]
     pub services: Vec<PathBuf>,
 }
 
 #[derive(Subcommand)]
 pub enum PeerCmd {
-    /// Dial a peer and keep reconnecting
+    /// List known peers and the ports they expose to us
+    Ls,
+    /// Dial a peer by key and keep reconnecting. `ig join` does this with an
+    /// invite; this is for a peer that pinned your key already.
     Add {
-        /// The peer's ticket, as printed by `ig id`
-        ticket: String,
-        /// Read the one-time enrollment token to present from this file.
+        /// The peer's key, as printed by `ig id`
+        key: String,
+        /// Read a one-time enrollment token to present from this file.
         /// Prefer this over --enroll: an argv value is visible in the process
         /// table and lands in shell history.
         #[arg(long = "enroll-file", value_name = "PATH", conflicts_with = "enroll")]
@@ -285,16 +368,14 @@ pub enum PeerCmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Disconnect from a peer and drop its pin
+    /// Disconnect from a peer, drop its pin and every grant naming it
     Rm {
-        /// The peer's ticket
-        ticket: String,
+        /// The peer's key
+        key: String,
         /// Validate without disconnecting
         #[arg(long)]
         dry_run: bool,
     },
-    /// List known peers and the ports they expose to us
-    Ls,
     /// Authorize a peer by key, with no token (host-attested enrollment)
     Pin {
         /// The peer's key, e.g. reported by the workload over vsock
@@ -306,61 +387,15 @@ pub enum PeerCmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Mint a one-time enrollment token, valid 5 minutes
+    /// Mint a bare one-time enrollment token, valid 5 minutes. `ig invite`
+    /// wraps one of these with this daemon's address.
     Token {
         /// Label to pin the enrolling peer under
         #[arg(long)]
         label: String,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum PortCmd {
-    /// Grant a port to peers, and optionally declare what serves it
-    Expose {
-        port: u16,
-        /// Peer key(s) to grant to; defaults to every known peer
-        #[arg(long = "to", value_name = "KEY")]
-        to: Vec<String>,
-        /// Serve it by forwarding to any host:port this machine can reach
-        #[arg(long, group = "backend", value_name = "HOST:PORT")]
-        upstream: Option<String>,
-        /// Serve it by forwarding to a Unix socket on this machine
-        #[arg(long, group = "backend", value_name = "PATH")]
-        unix: Option<PathBuf>,
-        /// Serve it by reverse-proxying, using the [[route]] table in FILE
-        #[arg(long, group = "backend", value_name = "FILE")]
-        routes: Option<PathBuf>,
-        /// Report what would change, and change nothing
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Revoke grants for a port. Revoking the last one retires its service.
-    Unexpose {
-        port: u16,
-        /// Revoke only this peer's grant; defaults to every grant for the port
-        #[arg(long = "to", value_name = "KEY")]
-        to: Option<String>,
-        /// Report what would change, and change nothing
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// List the ports this daemon exposes and what serves each
-    Ls,
-    /// Bind a peer's port to a different local port, for when the number it
-    /// announced is already taken here
-    Bind {
-        /// The port as the peer announces it
-        port: u16,
-        /// Local port to listen on; 0 asks the OS for any free port
-        #[arg(long, required_unless_present = "clear")]
-        local: Option<u16>,
-        /// Drop the remap and go back to binding the announced port
-        #[arg(long, conflicts_with = "local")]
-        clear: bool,
-        /// Report what would change, and change nothing
-        #[arg(long)]
-        dry_run: bool,
+        /// Port(s) to grant whoever claims it (repeat or comma-separate)
+        #[arg(short = 'p', long = "port", value_delimiter = ',', value_name = "PORT")]
+        ports: Vec<u16>,
     },
 }
 
@@ -479,15 +514,14 @@ async fn run(cli: Cli) -> Result<i32> {
             )
             .await
         }
-        Command::Autostart { cmd } => match cmd {
-            AutostartCmd::Install { args, dry_run } => {
-                autostart::install(&cli.socket, args, dry_run, cli.format)
-            }
-            AutostartCmd::Uninstall { dry_run } => autostart::uninstall(dry_run, cli.format),
-            AutostartCmd::Restart { dry_run } => autostart::restart(dry_run, cli.format),
-            AutostartCmd::Status => autostart::status(cli.format),
-        },
-        Command::Upgrade { dry_run } => upgrade::run(dry_run, cli.format).await,
+        Command::Up { args, dry_run } => autostart::install(&cli.socket, args, dry_run, cli.format),
+        Command::Down { dry_run } => autostart::uninstall(dry_run, cli.format),
+        Command::Restart { dry_run } => autostart::restart(dry_run, cli.format),
+        Command::Update { dry_run } => upgrade::run(dry_run, cli.format).await,
+
+        // Repeats a request rather than streaming, so it is its own loop here
+        // instead of a single round trip through the client.
+        Command::Ping { peer, count } => client::ping(&cli.socket, &peer, count, cli.format).await,
 
         // Streams bytes rather than exchanging one request/response, so it does
         // not render like the control-socket commands below. It still talks to

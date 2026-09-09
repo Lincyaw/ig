@@ -50,8 +50,10 @@ use tracing::debug;
 use crate::protocol::{ErrorKind, Failure, Request, Response};
 
 /// The peer opens the exec bi-stream with this in place of a port number. It is
-/// never a real port (`expose 0` is meaningless and default-deny refuses it
-/// anyway), so intercepting it ahead of the grant check is unambiguous.
+/// never a real port (`serve 0` is meaningless and default-deny refuses it
+/// anyway), so intercepting it ahead of the grant check is unambiguous. Probes
+/// share it, and lead with `peer::PROBE_MAGIC` where an exec request leads
+/// with its length prefix.
 pub const SENTINEL_PORT: u16 = 0;
 
 /// The peer's exec handler writes this before any child output. The daemon

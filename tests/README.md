@@ -11,7 +11,19 @@ against a real daemon for the things a unit cannot reach: the control socket,
 the exit codes, stream discipline, and what survives a restart.
 
 Nothing needs the network, a second machine, or a fixed port, so it all runs in
-CI on every push. It takes about three seconds.
+CI on every push. It takes about three seconds. The invite test does have two
+sandboxed daemons find each other over loopback, because an invite carries the
+inviter's direct addresses; nothing in it asserts that they did.
+
+## The other run: `tests/netem.sh`
+
+Two daemons in a private network namespace (`unshare -Urn`, no root needed)
+with `tc netem` between them: delay, loss, blackouts, flapping, a saturated
+link, hundreds of tunnels, `SIGKILL` on either side, a reused invite, a port
+collision. About four minutes, and it prints a table for a person to read
+rather than pass/fail. Run it after touching the connection loop, the
+transport config, or the copy loop, and compare with the last run. It needs
+`tc`, `iperf3`, `curl`, `nc` and `python3`.
 
 ## What is deliberately not covered
 

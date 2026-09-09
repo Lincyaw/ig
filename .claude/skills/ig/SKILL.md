@@ -1,6 +1,6 @@
 ---
 name: ig
-description: "Operate ig, a peer-to-peer tunnel that makes one machine's internal network reachable from another machine -- internal-only websites, databases on private hosts, unix sockets, ports behind NAT. Use this skill whenever the user wants to reach something only one specific machine can see (a corporate intranet site, a database behind a bastion, a docker socket on a laptop), whenever they mention ig / iroh-gate / a jump host / tunnelling or tunneling into an internal network, and whenever an ig command, a services.toml, or a route table needs writing or debugging. Use it even when they describe the problem without naming the tool: 'I need a VPN into the office', 'expose this port to my other box', 'my server can't resolve that hostname but my laptop can'. Do NOT use it for ordinary local port forwarding that plain ssh -L already solves between two reachable hosts, or for public-internet ingress tools like ngrok or Cloudflare Tunnel."
+description: "Operate ig, a peer-to-peer tunnel that makes one machine's internal network reachable from another machine -- internal-only websites, databases on private hosts, unix sockets, ports behind NAT. Use this skill whenever the user wants to reach something only one specific machine can see (a corporate intranet site, a database behind a bastion, a docker socket on a laptop), whenever they mention ig / a jump host / tunnelling or tunneling into an internal network, and whenever an ig command, a services.toml, or a route table needs writing or debugging. Use it even when they describe the problem without naming the tool: 'I need a VPN into the office', 'expose this port to my other box', 'my server can't resolve that hostname but my laptop can'. Do NOT use it for ordinary local port forwarding that plain ssh -L already solves between two reachable hosts, or for public-internet ingress tools like ngrok or Cloudflare Tunnel."
 ---
 
 # ig
@@ -13,20 +13,48 @@ Two daemons, one per machine. Keep the roles straight, because getting them
 backwards is the most common mistake:
 
 - **inside** -- the machine that *can already reach* the thing. It declares what
-  is worth reaching and grants it. Every upstream connection is made from here,
-  so names resolve with this machine's resolver and the upstream sees this
-  machine's address.
-- **outside** -- the machine that *wants* it. Granted ports simply appear on its
-  `127.0.0.1`. It runs no configuration of its own.
+  is worth reaching, serves it, and mints the invite. Every upstream connection
+  is made from here, so names resolve with this machine's resolver and the
+  upstream sees this machine's address.
+- **outside** -- the machine that *wants* it. It joins with the invite, and the
+  granted ports appear on its `127.0.0.1`. It runs no configuration of its own.
 
 If the user says "I want to reach X from Y", then X's machine is inside and Y is
 outside. Say which is which back to them before writing commands -- a
 misread here produces a setup that looks right and connects to nothing.
 
+The command vocabulary is deliberately tailscale's where it fits: `up`, `down`,
+`status`, `ping`, `netcheck`, `serve`, `update`.
+
+## Setting it up
+
+Four commands, three on the inside and one on the outside:
+
+```sh
+# --- inside ---
+ig up                                          # daemon under systemd / launchd
+ig serve 5432 --upstream db.internal:5432      # declare what a port serves
+ig invite --label laptop --port 5432           # -> one string, the invite
+
+# --- outside ---
+ig up
+ig join <INVITE>
+```
+
+`ig invite` mints a single-use token, valid five minutes, voided if the inside
+daemon restarts, and wraps it with the daemon's address and the ports it
+grants. `ig join` dials, presents it, and keeps reconnecting from then on. The
+ports named in `--port` bind on the outside machine as soon as it is enrolled;
+nothing else to import.
+
+`--port` can be repeated or comma-separated, and can name ports that are not
+served yet -- the grant waits for the `ig serve`. `--exec` on an invite also
+lets the joiner run commands here (see below).
+
 ## Choosing the backend
 
 This is the decision that matters, and `--help` will not make it for you. On the
-inside machine, an exposed port needs to know what serves it:
+inside machine, a served port needs to know what serves it:
 
 | The thing you want | Flag | Why this one |
 |---|---|---|
@@ -46,29 +74,66 @@ Two traps worth naming up front:
   tools that insist on a socket path need their TCP equivalent
   (`DOCKER_HOST=tcp://127.0.0.1:6000`).
 
+## Seeing what is going on
+
+`ig status` on either side is the first thing to run, and usually the last:
+
+```
+id      8445c4a4c621...
+relay   https://use1-1.relay.n0.iroh-canary.iroh.link./
+service running under systemd (user)
+
+peers
+  d89e137b29a8  laptop   online   direct 10.0.42.1:39407   2.8ms  ↑110.9K  ↓106.4K  1 tunnel  up 3h12m  offers -
+  1f00aa99bb00  ci       offline  last seen 4m ago, waiting for it to dial
+      no answer to 2 probes in a row
+
+served
+  5432    tcp db.internal:5432            to d89e137b29a8
+
+bindings
+  127.0.0.1:5432                          from 8445c4a4c621
+  port 8080 NOT bound                     from 8445c4a4c621
+      failed to bind 127.0.0.1:8080: Address already in use; move it with `ig bind 8080 --local 0`
+```
+
+Read it from the inside to confirm the grant landed (`served ... to <key>`),
+from the outside to confirm the port bound. Per peer: the path in use (direct,
+or which relay), the last probe's round trip, traffic on the connection, open
+tunnels, connection age, and for an offline peer when it was last seen and why
+it went. A port that failed to bind says so, with the fix.
+
+- `ig ping <peer>` -- one application-level round trip through the peer's
+  daemon, with the path it took. `-c 5` for a few. `<peer>` is a key, a key
+  prefix, or a label; the inviter's hostname becomes its label on the joiner.
+- `ig netcheck` -- this machine's own network: public address, whether the NAT
+  keeps a stable mapping (hole punching works) or varies it (expect the relay),
+  latency to each relay.
+- `--format json` on any of them for a script.
+
+A tunnel that resolves but returns nothing usually means the backend is wrong,
+not that the tunnel is broken; the `served` column names the backend.
+
 ## Running a command on a peer (`ig exec`)
 
 Remote command execution without ssh, for an agent to drive. This is *not* a
 backend on a port -- it is addressed by peer. The inside machine grants a peer
-the right to exec; the outside machine runs commands by peer key. Default deny:
-a peer with no grant cannot exec.
+the right to exec; the outside machine runs commands by peer. Default deny: a
+peer with no grant cannot exec.
 
 ```sh
 # inside: let a peer run a command here. Default command is `bash -c`.
-ig exec-grant <outside-key>                 # == --run bash -c
+ig invite --label laptop --exec               # at enrollment, or later:
+ig exec-grant <outside-key>                   # == --run bash -c
 ig exec-grant <outside-key> --run journalctl -f   # a fixed command instead
-ig exec-revoke <outside-key>                # take it back
-ig peer ls                                  # shows "exec bash -c" beside the peer
+ig exec-revoke <outside-key>                  # take it back
+ig status                                     # shows "may exec: bash -c" under the peer
 
 # outside: run a command on that peer, stdout/stderr/exit code streamed back
 ig exec <peer> -- 'grep -c MARKER /var/log/app.log'   # one shell string
 echo "$patch" | ig exec <peer> -- 'git -C /srv/app apply'   # stdin forwarded
 ig exec <peer> --cwd /srv/app -- 'ls -la'             # run somewhere specific
 ```
-
-`<peer>` is a full key, a key prefix, or an enrolment label -- whatever names a
-connected peer unambiguously. Nothing is a port, and no local listener is ever
-opened: `ig exec` reaches the peer through your own daemon, which proxies it.
 
 The things that trip people up:
 
@@ -94,153 +159,108 @@ treat it like handing that peer a shell: grant a specific command rather than
 `bash` where you can (`--run journalctl -f`), run the daemon as a restricted
 user, and do not grant a key you would not `ssh` from.
 
-## Setting it up
-
-Two commands per side, in this order. `ig id` prints a machine's ticket, which
-is its public key -- safe to paste anywhere.
-
-```sh
-# --- inside ---
-ig daemon &
-ig id                                              # -> TICKET_INSIDE
-
-# --- outside ---
-ig daemon &
-ig id                                              # -> TICKET_OUTSIDE
-
-# --- inside: authorize, then declare ---
-ig peer pin <TICKET_OUTSIDE> --label laptop
-ig port expose 5432 --upstream db.internal:5432
-ig port expose 8080 --routes sites.toml
-
-# --- outside: dial in ---
-ig peer add <TICKET_INSIDE>
-```
-
-Both halves are required and they are not symmetric: the inside machine
-authorizes the outside key, and the outside machine dials the inside ticket.
-Authorizing without dialing leaves nothing connected; dialing without being
-authorized is refused.
-
-Granted ports then bind themselves on the outside machine. Nothing to import.
-
-### The alternative: startup flags
-
-The same declarations can also be passed as daemon arguments, which is useful
-for temporary overlays or generated units:
-
-```sh
-ig daemon --service services.toml -a <TICKET_OUTSIDE> -e 5432,8080
-```
-
-`--service` takes the same declarations as `expose`, in a file (see the
-reference below). Note the asymmetry: ports declared in a `--service` file are
-granted to the `-a` peers automatically, whereas a runtime `ig port expose`
-grants to every currently known peer unless `--to <key>` names one. Peers added
-with `ig peer add` are persistent, so do not put `-a` in the unit just to keep a
-normal dial relationship after reboot.
-
-### The alternative: enrollment tokens
-
-When you cannot get the outside machine's key in advance -- a VM you are about
-to boot, a container in CI -- mint a one-time token instead:
-
-```sh
-ig peer token --label ci > /run/token          # inside
-ig peer add <TICKET_INSIDE> --enroll-file /run/token    # outside
-```
-
-Three things about tokens that will bite otherwise: they live in memory, so
-restarting the inside daemon voids every outstanding one; they expire after five
-minutes; and they authorize the next connection from the peer that presents
-them. Prefer `--enroll-file` over `--enroll <TOKEN>` -- an argv value is visible
-in the process table and lands in shell history.
-
 ## Keeping it running
 
-`ig daemon` is a foreground process and never forks. Do not reach for `&` and
-`nohup` as the answer to "run it in the background" -- hand it to the platform's
-supervisor instead, which is what survives a crash and a reboot:
+`ig up` writes a systemd user unit or a LaunchAgent, points it at the running
+binary by absolute path, starts it, and enables it at login. Everything after
+`--` is handed to `ig daemon`:
 
 ```sh
-ig autostart install -- --service ~/.config/ig/services.toml
+ig up -- --service ~/.config/ig/services.toml
 ```
 
-That writes a systemd user unit or a LaunchAgent, points it at the running
-binary by absolute path, starts it, and enables it at login. `autostart status`
-reports where the unit is and whether it is up; `restart` picks up an upgrade or
-an edited service file; `uninstall` removes it. `--dry-run` prints the unit
-instead of writing it, which is also the fastest way to answer "what exactly
-would this run".
+`ig status` shows whether the unit is installed and running. `ig restart` picks
+up an `ig update` or an edited service file; `ig down` stops it and removes the
+unit. `ig up --dry-run` prints the unit instead of writing it, which is also
+the fastest way to answer "what exactly would this run".
 
-`ig upgrade` replaces the binary with the latest release, checked against the
+`ig daemon` is the foreground process the supervisor runs, and it never forks.
+Do not reach for `&` and `nohup` as the answer to "run it in the background" --
+that is what `ig up` is for.
+
+`ig update` replaces the binary with the latest release, checked against the
 release's `SHA256SUMS`. It does not restart anything -- a running daemon keeps
-executing the old code until `ig autostart restart`. It needs no `gh` and no
-token; on a private repository it
-needs `GH_TOKEN`/`GITHUB_TOKEN` or a logged-in `gh`.
+executing the old code until `ig restart`.
 
-What you declare over the control socket -- dial peers from `peer add`, grants,
-backends, `port bind` remaps -- is written to `<key>.state.json` and restored on
-startup, so do not bake it into the unit to survive reboots. Declarations passed
-to `ig daemon` work the other way round: they are an overlay for that run and
-are not recorded, so a `--service` file wins over a stored backend for the same
+What you declare over the control socket -- peers from `join`, grants and
+backends from `serve`, `bind` remaps, what an invite granted -- is written to
+`<key>.state.json` and restored on startup, so do not bake it into the unit to
+survive reboots. Declarations passed to `ig daemon` (`-a`, `-e`, `--service`,
+`--bind`) work the other way round: they are an overlay for that run and are
+not recorded, so a `--service` file wins over a stored backend for the same
 port, and dropping `-e` from a unit drops that grant. Use the unit to keep the
-daemon running and to apply intentional startup overlays; use `ig peer add` and
-`ig port expose` for what you are deciding now.
+daemon running and to apply intentional startup overlays; use `join`, `serve`
+and `invite` for what you are deciding now.
 
-## Checking that it worked
+## The manual path (`ig peer`)
 
-`ig status` on either side. Read it from the inside to confirm the grant landed,
-from the outside to confirm the port bound:
+When an invite does not fit -- you already have the other machine's key, or a
+pipeline keeps secrets in files -- the pieces an invite bundles are available
+one at a time. `ig id` prints a machine's key, which is public.
 
 ```sh
-ig status                       # for a person
-ig status --format json         # for a script
+# inside: authorize by key, no token
+ig peer pin <OUTSIDE_KEY> --label laptop
+ig serve 5432 --upstream db.internal:5432 --to <OUTSIDE_KEY>
+
+# outside: dial by key
+ig peer add <INSIDE_KEY>
+
+# or, a bare token for a machine whose key you cannot know in advance
+ig peer token --label ci --port 5432 > /run/token          # inside
+ig peer add <INSIDE_KEY> --enroll-file /run/token          # outside
 ```
 
-The exposed table names the backend, which is the fastest way to catch a port
-declared with the wrong one. Then just use the port: `curl`, `psql`, whatever
-the protocol actually is. A tunnel that resolves but returns nothing usually
-means the backend is wrong, not that the tunnel is broken.
+`ig peer ls` lists what `status` shows about peers; `ig peer rm <key>`
+disconnects one and drops its pin and every grant naming it. Note that
+`ig serve <port>` without `--to` grants to every peer currently known, so on a
+daemon with several peers name the one you mean.
 
 ## When it does not work
 
-Work down this list. Most of it is not guessable from the error message.
+Start with `ig status` on both sides; most of this is written there now.
 
-**`peer add` succeeded but the peer is still offline.** That is a connectivity
-state, not a configuration failure. `peer add` records dial intent and the daemon
-keeps retrying; `ig status` flips to `online` when endpoint discovery and the
-peer connection come together. If it stays offline, check that the other side
-has pinned this daemon's current `ig id` or that you presented a fresh
-`--enroll-file` token.
+**The peer is offline.** The second line under it says why: `dial failed:
+no answer within 10s` means the other daemon is not reachable at all (is it
+running? `ig status` there); `not authorized` on the *inside* log means the
+outside presented no valid token -- mint a fresh invite, they expire in five
+minutes and die with a restart; `no answer to 2 probes in a row` means the
+transport was up but the daemon stopped answering. `waiting for it to dial`
+means this side pinned the peer and is not dialing -- that is the inside's
+normal state; the outside is the one that dials.
 
-**A granted port never appears on the outside machine.** The grant names a
-specific key. Run `ig port ls` on the inside and check the `to` column actually
-holds the outside machine's key -- a grant to the wrong key, or to nobody, looks
-identical to a working one until you look.
+**Online, but slow.** Look at the path. `relay https://...` means hole punching
+did not succeed and every byte goes through that relay; `ig netcheck` says
+whether the NAT is the reason (`varies by destination`). Direct paths usually
+appear within a few seconds of connecting; if one never does, both sides are
+behind NATs that cannot be punched.
 
-**The daemon log says `failed to bind 127.0.0.1:<port>`.** Something local
-already owns that number. The peer chose it, so move it on your side:
+**A granted port never appears on the outside machine.** Run `ig status` on the
+inside and check the `to` column of `served` actually holds the outside
+machine's key -- a grant to the wrong key, or to nobody, looks identical to a
+working one until you look. A `--service` file declares backends but grants
+nothing by itself: the grant comes from `invite --port` or `serve --to`.
+
+**`port N NOT bound` under bindings.** Something local already owns that
+number. The peer chose it, so move it on your side:
 
 ```sh
-ig port bind 5432 --local 5433     # the peer's 5432 arrives on localhost:5433
-ig port bind 5432 --local 0        # or let the OS pick; status reports which
-ig port bind 5432 --clear          # back to the announced number
+ig bind 5432 --local 5433     # the peer's 5432 arrives on localhost:5433
+ig bind 5432 --local 0        # or let the OS pick; status reports which
+ig bind 5432 --clear          # back to the announced number
 ```
-
-It takes effect immediately, with no need to wait for a re-announce.
 
 **An HTTP upstream serves the wrong site, or a default landing page.** The Host
 header. The client dialed `127.0.0.1:8080` through a tunnel, so its Host names
 the tunnel rather than the site, and an upstream that vhosts on Host has no way
 to know better. Set `host_header` on the route.
 
-**A port stopped working after a revoke.** Revoking the *last* grant for a port
-retires its backend, whichever way the revoke was spelled. Re-`expose` it with
-the backend again, not just the grant.
+**A port stopped working after `unserve`.** Revoking the *last* grant for a
+port retires its backend too. `serve` it again with the backend, not just the
+grant.
 
 **Exit code 7.** No daemon is listening on that control socket. Check `--socket`
-or `IG_SOCKET`; the default is `/tmp/ig.sock`.
+or `IG_SOCKET`; the default is `/tmp/ig.sock`. `ig up` starts one.
 
 **Two daemons on one machine collide.** They need distinct `--socket` *and*
 distinct `--key`, or the second silently shares the first's identity.
@@ -258,15 +278,16 @@ parsing prose:
 
 - `--format json` on any command; `--dry-run` on every mutating one.
 - Exit codes carry the reason: `2` invalid, `3` not found, `4` denied, `5`
-  conflict, `7` no daemon. Branch on these, never on the message text.
-- `detail`, `backend`, and error message strings are human-facing and may be
-  reworded in any release. Do not build logic on them.
+  conflict, `7` no daemon or peer offline. Branch on these, never on the
+  message text.
+- `detail`, `backend`, `path`, `last_error` and error message strings are
+  human-facing and may be reworded in any release. Do not build logic on them.
 - Nothing prompts or reads stdin, ever, so one call always completes an
   operation.
 
 ```sh
-ig status --format json | jq -r '.exposed[].port'
-ig port expose 8080 --routes sites.toml --dry-run --format json
+ig status --format json | jq -r '.peers[] | select(.online) | .key'
+ig serve 8080 --routes sites.toml --dry-run --format json
 ```
 
 `ig --dump-schema` emits the whole command tree as JSON, generated from the
@@ -343,33 +364,38 @@ port. See "Running a command on a peer" above.
 ### Command tree
 
 ```
-ig daemon [options]              Start the daemon
-ig id                            This daemon's endpoint id (its ticket)
-ig status                        Peers, exposed ports, local bindings
+ig up [-- <daemon args>]          Run the daemon under systemd / launchd
+ig down                           Stop it and remove the unit
+ig restart                        Restart it (after update, or a changed --service)
+ig daemon [options]               The foreground daemon the supervisor runs
 
-ig peer add <ticket>             Dial a peer and keep reconnecting
-ig peer rm <ticket>              Disconnect, drop its pin
-ig peer ls                       Known peers, and what they expose to us
-ig peer pin <key> --label <l>    Authorize by key, no token
-ig peer token --label <l>        Mint a one-time token (5 min, in memory)
+ig status                         Self, relay, service, peers, served ports, bindings
+ig id                             This daemon's key
+ig ping <peer> [-c N]             Round trip through a peer's daemon, and the path
+ig netcheck                       Relay, public address, NAT behaviour, relay latency
 
-ig port expose <port> [--to <key>] [--upstream H:P | --unix P | --routes F]
-ig port unexpose <port> [--to <key>]
-ig port ls                       Exposed ports and what serves each
-ig port bind <port> --local <p>  Land a peer's port elsewhere
+ig invite --label <l> [--port P,..] [--exec [CMD..]]   One string that lets a machine join
+ig join <invite>                  Dial the inviter, present the token, keep reconnecting
+
+ig serve [<port>] [--to <key>] [--upstream H:P | --unix P | --routes F]
+                                  Grant a port and declare what serves it; no port lists
+ig unserve <port> [--to <key>]
+ig bind <port> --local <p> | --clear   Land a peer's port elsewhere
+
+ig peer ls                        Known peers
+ig peer add <key> [--enroll-file F]    Dial by key (the peer pinned you, or a token)
+ig peer rm <key>                  Disconnect, drop its pin and grants
+ig peer pin <key> --label <l>     Authorize by key, no token
+ig peer token --label <l> [--port P,..]   A bare token, for pipelines
 
 ig exec-grant <key> [--run <cmd...>]   Let a peer exec here (default bash -c)
-ig exec-revoke <key>                   Take it back
-ig exec <peer> [--cwd <dir>] -- <cmd...>
-                                 Run a command on a peer that granted you exec
+ig exec-revoke <key>              Take it back
+ig exec <peer> [--cwd <dir>] -- <cmd...>   Run a command on a peer that granted you exec
 
-ig send <file>                   Offer one file; prints a ticket, serves until ^C
-ig recv <ticket> [-o <path>]     Fetch the file a ticket names
+ig send <file>                    Offer one file; prints a ticket, serves until ^C
+ig recv <ticket> [-o <path>]      Fetch the file a ticket names
 
-ig autostart install [-- <daemon args>]   Supervise it (systemd / launchd)
-ig autostart uninstall | restart | status
-ig upgrade                       Replace this binary with the latest release
-
+ig update                         Replace this binary with the latest release
 ig completion <shell>
 ```
 
@@ -383,6 +409,28 @@ for as long as `ig send` runs. Use them for handing someone a file without
 enrolling their machine; use a granted port for anything standing.
 
 State lives at `$XDG_STATE_HOME/ig/key` (default `~/.local/state/ig/key`), with
-pins beside it as `<key>.peers.json`. The key is the machine's identity: keep it
-and the ticket stays stable across restarts, which is what lets you bake one
-ticket into a workload you boot repeatedly.
+pins beside it as `<key>.peers.json` and the record as `<key>.state.json`. The
+key is the machine's identity: keep it and the key stays stable across
+restarts, which is what lets you bake one into a workload you boot repeatedly.
+
+### Connection behaviour
+
+A live connection is probed end to end every 10 seconds; two unanswered probes,
+or 15 seconds with no packet at all, close it and the outside dials again. A
+tunnel opened on a connection that has been quiet for 3 seconds carries a probe
+with it, so a client connecting to a port whose peer just vanished fails in
+about 5 seconds rather than hanging. Dial attempts are bounded at 8 seconds
+and back off from 1 to 6 seconds; a peer that accepts the handshake and hangs
+up at once (a used invite, a port collision) counts as a failure and backs off
+the same way. A change in the machine's own addresses (waking up, a new
+network) resets the backoff and retries at once. A daemon stopped by its
+supervisor closes its connections first, so `ig restart` on one side shows as
+a second or two of `offline` on the other, not twenty. The daemon keeps its
+UDP port across restarts (`<key>.port`) and remembers the addresses an invite
+carried, so two machines on a LAN with no route to the public lookup service
+still find each other again after either restarts.
+
+Known limit: on a path with random packet loss (bad Wi-Fi, congested LTE) a
+tunnel can be far slower than plain TCP on the same path, and erratically so.
+That is QUIC's loss recovery in the transport ig rides on, not the tunnel;
+`ig status` shows `lost N` beside the path when this is what is happening.

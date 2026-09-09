@@ -1,4 +1,4 @@
-//! `ig upgrade` -- replace this binary with the latest release.
+//! `ig update` -- replace this binary with the latest release.
 //!
 //! Three things make this safe enough to run unattended. The asset is named
 //! after the triple this binary was compiled for, taken from the compiler at

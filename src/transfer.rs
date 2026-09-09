@@ -99,7 +99,7 @@ const MAX_DIRECT: usize = 8;
 /// With no relay they are the only way in, so then they stay: capped, and with
 /// loopback last, since it is the least use to anyone else and so the first
 /// thing worth dropping.
-fn trim_addrs(mut addr: EndpointAddr) -> EndpointAddr {
+pub(crate) fn trim_addrs(mut addr: EndpointAddr) -> EndpointAddr {
     use iroh::TransportAddr;
 
     if addr

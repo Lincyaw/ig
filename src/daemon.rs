@@ -1,28 +1,57 @@
 //! Daemon - manages iroh endpoint, peers, and tunnels.
 
 use crate::enroll::{Pins, Tokens};
+use crate::exec::ExecRequest;
 use crate::grants::Grants;
-use crate::peer::PeerManager;
+use crate::peer::{Enrolled, PeerManager};
 use crate::protocol::{
-    ErrorKind, ExposedInfo, Failure, GrantInfo, ListInfo, RemapInfo, Request, Response, ALPN,
+    ErrorKind, ExposedInfo, Failure, GrantInfo, Invite, ListInfo, NetInfo, RemapInfo, Request,
+    Response, ALPN,
 };
 use crate::service::Services;
 use crate::state::{State, Store};
+use crate::tunnel::PeerConnection;
 use anyhow::{anyhow, Context, Result};
-use iroh::{Endpoint, EndpointId, SecretKey};
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::QuicTransportConfig;
+use iroh::{Endpoint, EndpointId, SecretKey, Watcher};
 use std::collections::BTreeSet;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{copy_bidirectional, join, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, RwLock};
 use tracing::{error, info, warn};
 
-use crate::exec::ExecRequest;
-use crate::tunnel::PeerConnection;
+/// How long a connection may go without a packet from the other side before
+/// the transport declares it dead. iroh's default is 30 seconds, and every
+/// second of it was a second a client sat on a dead tunnel: a QUIC stream
+/// opens locally without the peer's say-so, so nothing failed until this
+/// expired. Keep-alives go every 5 seconds, so 15 means three lost in a row.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How much a single stream may have in flight before the receiver has read
+/// it. This is the number that bounds a tunnel's throughput on a long path:
+/// bytes per round trip. quinn's default of 1.25MB gave 30 Mbit/s on a
+/// 100 Mbit link at 300ms RTT, measured under netem; 16MB gave 75, and 261
+/// on a 300 Mbit link where the default managed 31. It is a ceiling, not an
+/// allocation: memory is used only for data the reader has not drained yet.
+///
+/// It is also how far ahead of the link the daemon will read from a local
+/// socket, and so how long a closed client keeps the link busy: on a lossy
+/// 12 Mbit path 16MB took twenty seconds to drain. 8MB halves that and still
+/// allows 200 Mbit/s at 300ms.
+const STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+
+/// Streams a peer may have open on one connection at once: one per tunnel,
+/// plus the probes. quinn's default of 100 turned a port with a hundred idle
+/// clients into a dead connection -- the probe could not open a stream, so
+/// it "went unanswered", twice, and the connection was dropped for it.
+const MAX_STREAMS: u32 = 4096;
 
 pub struct Daemon {
     /// The iroh endpoint
@@ -42,6 +71,9 @@ pub struct Daemon {
     record: RwLock<State>,
     /// Where that record is written so a restart keeps it
     store: Store,
+    /// Addresses learned from invites, alongside the usual DNS lookup, so a
+    /// `join` dials what the invite said rather than waiting on a lookup
+    known_addrs: MemoryLookup,
 }
 
 /// Default key location: $XDG_STATE_HOME/ig/key (~/.local/state/ig/key)
@@ -231,12 +263,85 @@ impl Daemon {
     pub async fn new(key_path: &Path, services: Services, record: State) -> Result<Arc<Self>> {
         let secret_key = load_or_create_key(key_path)?;
 
-        let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
-            .secret_key(secret_key)
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
-            .await
-            .context("failed to create iroh endpoint")?;
+        let idle = IDLE_TIMEOUT
+            .try_into()
+            .map_err(|e| anyhow!("idle timeout out of range: {e}"))?;
+        // Congestion control stays quinn's Cubic. BBR and a laxer loss
+        // threshold were both tried under netem with random loss: results
+        // swung fifteenfold between identical runs, and BBR could lose a
+        // clean 100 Mbit link to a few Mbit. Nothing that erratic is a
+        // default. Random loss remains the one condition where a tunnel is
+        // far slower than plain TCP would be, and that is the transport's to
+        // fix, not this daemon's.
+        let transport = QuicTransportConfig::builder()
+            .max_idle_timeout(Some(idle))
+            .stream_receive_window(STREAM_WINDOW.into())
+            .max_concurrent_bidi_streams(MAX_STREAMS.into())
+            // Unacknowledged bytes across every stream. Twice one stream's
+            // window rather than quinn's eight times: this is also how much
+            // the daemon will absorb from a local socket ahead of the link,
+            // and a closed client should not leave the link busy for long.
+            .send_window(u64::from(STREAM_WINDOW) * 2)
+            .build();
+        let known_addrs = MemoryLookup::new();
+        let build = |port: u16| {
+            let mut builder = Endpoint::builder(iroh::endpoint::presets::N0)
+                .secret_key(secret_key.clone())
+                .alpns(vec![ALPN.to_vec()])
+                .transport_config(transport.clone())
+                .address_lookup(known_addrs.clone());
+            if port != 0 {
+                builder = builder
+                    .clear_ip_transports()
+                    .bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
+                    .context("bind address")?
+                    .bind_addr(std::net::SocketAddr::from((
+                        std::net::Ipv6Addr::UNSPECIFIED,
+                        port,
+                    )))
+                    .context("bind address")?;
+            }
+            Ok::<_, anyhow::Error>(builder)
+        };
+        // The same UDP port every run, so the direct addresses peers already
+        // hold for this daemon stay good across a restart. A fresh port each
+        // time meant every cached address went stale at once, and a peer with
+        // no lookup service in reach had no way back. Chosen here rather than
+        // left to the kernel even the first time: asked for port 0, the v4 and
+        // v6 sockets come back on two different ports, and only one of them
+        // can be remembered.
+        let port_path = PathBuf::from(format!("{}.port", key_path.display()));
+        let remembered = std::fs::read_to_string(&port_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok());
+        let mut candidates: Vec<u16> = remembered.into_iter().collect();
+        candidates.extend((0..4).map(|_| rand::random_range(49152..=65535u16)));
+        candidates.push(0);
+        let mut endpoint = None;
+        for (i, port) in candidates.iter().copied().enumerate() {
+            match build(port)?.bind().await {
+                Ok(ep) => {
+                    endpoint = Some(ep);
+                    break;
+                }
+                Err(e) if i + 1 < candidates.len() => {
+                    warn!("cannot bind port {port} ({e}); trying another");
+                }
+                Err(e) => return Err(anyhow!("failed to create iroh endpoint: {e}")),
+            }
+        }
+        let endpoint = endpoint.ok_or_else(|| anyhow!("failed to create iroh endpoint"))?;
+        let wanted = remembered.unwrap_or(0);
+        if let Some(bound) = endpoint.bound_sockets().first().map(|a| a.port()) {
+            if bound != wanted {
+                if let Err(e) = std::fs::write(&port_path, format!("{bound}\n")) {
+                    warn!(
+                        "cannot remember port {bound} in {}: {e}",
+                        port_path.display()
+                    );
+                }
+            }
+        }
 
         let grants = Arc::new(RwLock::new(Grants::default()));
         let tokens = Arc::new(Tokens::default());
@@ -245,6 +350,7 @@ impl Daemon {
         let pins = Pins::new(PathBuf::from(format!("{}.peers.json", key_path.display())));
         let pinned = pins.load()?;
 
+        let (enrolled_tx, enrolled_rx) = mpsc::unbounded_channel();
         let services = Arc::new(services);
         let daemon = Arc::new(Self {
             peers: Arc::new(PeerManager::new(
@@ -253,6 +359,7 @@ impl Daemon {
                 tokens.clone(),
                 pins,
                 services.clone(),
+                enrolled_tx,
             )),
             endpoint,
             grants,
@@ -260,6 +367,7 @@ impl Daemon {
             services,
             record: RwLock::new(record),
             store: Store::new(key_path),
+            known_addrs,
         });
 
         for pin in pinned {
@@ -268,11 +376,127 @@ impl Daemon {
             }
         }
 
+        tokio::spawn(daemon.clone().apply_enrollments(enrolled_rx));
+        tokio::spawn(daemon.clone().watch_network());
+
         Ok(daemon)
     }
 
+    /// Grant what an invite promised, once the peer it was for has enrolled.
+    ///
+    /// This is the one path other than a control-socket request that edits the
+    /// record, and it is still the socket's doing: the grants were declared
+    /// there, in `invite`, and only their grantee was unknown until now.
+    async fn apply_enrollments(self: Arc<Self>, mut enrolled: mpsc::UnboundedReceiver<Enrolled>) {
+        while let Some(Enrolled {
+            key,
+            label,
+            ports,
+            exec,
+        }) = enrolled.recv().await
+        {
+            let key_str = key.to_string();
+            for &port in &ports {
+                if let Err(e) = self.expose(port, &[key]).await {
+                    error!("granting {port} to enrolled peer {key}: {e:#}");
+                }
+            }
+            if let Some(command) = &exec {
+                if let Err(e) = self.peers.set_exec_grant(&key_str, command.clone()) {
+                    error!("exec grant for enrolled peer {key}: {e:#}");
+                }
+            }
+            let result = self
+                .remember(|r| {
+                    for &port in &ports {
+                        r.grant(port, std::slice::from_ref(&key_str), None);
+                    }
+                    if let Some(command) = &exec {
+                        r.exec_grant(&key_str, command.clone());
+                    }
+                })
+                .await;
+            match result {
+                Ok(()) => info!(
+                    "\"{label}\" ({key}) enrolled with port(s) {ports:?}{}",
+                    if exec.is_some() { " and exec" } else { "" }
+                ),
+                Err(e) => error!("recording what \"{label}\" was granted: {e:#}"),
+            }
+            // The grants landed after the announcement that went out on
+            // enrollment; tell the peer again so it binds them now.
+            self.peers.broadcast_grants().await;
+        }
+    }
+
+    /// Kick every dialer whenever this endpoint's own addresses change. That
+    /// is the signal that the machine's network changed -- woke up, moved
+    /// Wi-Fi, got a relay back -- and the moment a stalled reconnect should
+    /// stop waiting out its backoff.
+    async fn watch_network(self: Arc<Self>) {
+        let mut addrs = self.endpoint.watch_addr();
+        loop {
+            match addrs.updated().await {
+                Ok(addr) => {
+                    info!(
+                        "network changed: {} address(es), relay {}",
+                        addr.addrs.len(),
+                        addr.relay_urls()
+                            .next()
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|| "none".into())
+                    );
+                    self.peers.kick_dialers();
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Everything the endpoint has learned about the network it is on.
+    fn net_info(&self) -> NetInfo {
+        let addr = self.endpoint.addr();
+        let mut info = NetInfo {
+            relay: addr.relay_urls().next().map(|u| u.to_string()),
+            addrs: addr.ip_addrs().map(|a| a.to_string()).collect(),
+            ..NetInfo::default()
+        };
+        if let Some(report) = self.endpoint.net_report().get() {
+            info.reported = true;
+            info.udp_v4 = report.udp_v4;
+            info.udp_v6 = report.udp_v6;
+            info.global_v4 = report.global_v4.map(|a| a.to_string());
+            info.global_v6 = report.global_v6.map(|a| a.to_string());
+            info.mapping_varies_by_dest = report.mapping_varies_by_dest();
+            info.captive_portal = report.captive_portal;
+            info.relay_latency_ms = report
+                .relay_latency
+                .iter()
+                .map(|(_, url, latency)| (url.to_string(), latency.as_secs_f64() * 1000.0))
+                .collect();
+            info.relay_latency_ms
+                .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            info.relay_latency_ms.dedup_by(|a, b| a.0 == b.0);
+        }
+        info
+    }
+
+    /// Mint an invite: this daemon's address and a token that grants `ports`.
+    fn invite(&self, label: String, ports: Vec<u16>, exec: Option<Vec<String>>) -> String {
+        let token = self.tokens.mint(label, ports, exec);
+        Invite {
+            // Trimmed the way `send` trims its ticket: with a relay in it the
+            // direct addresses only make the string unpasteable.
+            addr: crate::transfer::trim_addrs(self.endpoint.addr()),
+            token,
+            name: hostname(),
+        }
+        .to_string()
+    }
+
+    /// The bare key. An address with relay and direct addresses is what an
+    /// invite carries; by itself the key is enough to dial, via lookup.
     pub fn ticket(&self) -> String {
-        // TODO: proper ticket serialization
         self.endpoint.id().to_string()
     }
 
@@ -335,6 +559,9 @@ impl Daemon {
         for (port, local) in record.binds {
             self.peers.set_bind(port, Some(local)).await;
         }
+        for (_, addr) in record.known_addrs {
+            self.known_addrs.add_endpoint_info(addr);
+        }
         for peer in record.dial_peers {
             match parse_key(&peer) {
                 Ok(id) => self.peers.ensure_dial_peer(id, None).await,
@@ -385,9 +612,16 @@ impl Daemon {
 
     pub async fn list(&self) -> ListInfo {
         let grants = self.grants.read().await;
+        let addr = self.endpoint.addr();
+        let relay = addr.relay_urls().next().map(|u| u.to_string());
+        let addrs = addr.ip_addrs().map(|a| a.to_string()).collect();
+        let peers = self.peers.list().await;
+        let bindings = self.peers.list_bindings().await;
         ListInfo {
             me: self.endpoint.id().to_string(),
-            peers: self.peers.list().await,
+            relay,
+            addrs,
+            peers,
             i_expose: grants
                 .ports()
                 .into_iter()
@@ -404,7 +638,7 @@ impl Daemon {
                     to: to.to_string(),
                 })
                 .collect(),
-            bindings: self.peers.list_bindings().await,
+            bindings,
             remaps: self
                 .peers
                 .binds_snapshot()
@@ -621,7 +855,66 @@ impl Daemon {
                 Response::List(self.list().await)
             }
             Request::Ticket => Response::Ticket(self.ticket()),
-            Request::GrantToken { label } => Response::Token(self.tokens.mint(label)),
+            Request::GrantToken { label, ports, exec } => {
+                Response::Token(self.tokens.mint(label, ports, exec))
+            }
+            Request::Invite { label, ports, exec } => {
+                if let Some(command) = &exec {
+                    if command.is_empty() || command[0].is_empty() {
+                        return Response::error(
+                            Failure::new(ErrorKind::Invalid, "exec grant needs a command").into(),
+                        );
+                    }
+                }
+                Response::Invite(self.invite(label, ports, exec))
+            }
+
+            Request::Join { invite, dry_run } => {
+                let invite: Invite = match invite.parse() {
+                    Ok(i) => i,
+                    Err(e) => {
+                        return Response::error(
+                            Failure::new(ErrorKind::Invalid, format!("not an invite: {e}")).into(),
+                        )
+                    }
+                };
+                let id = invite.addr.id;
+                if id == self.endpoint.id() {
+                    return Response::error(
+                        Failure::new(ErrorKind::Invalid, "that invite is from this daemon").into(),
+                    );
+                }
+                if dry_run {
+                    return Response::done(true, format!("join {id}"));
+                }
+                // The addresses are a head start for the dial; the id is what
+                // it is to, so a stale address still resolves the usual way.
+                self.known_addrs.add_endpoint_info(invite.addr.clone());
+                match self
+                    .peers
+                    .add_peer_named(&id.to_string(), Some(invite.token), invite.name)
+                    .await
+                {
+                    Ok(()) => match self
+                        .remember(|r| {
+                            r.dial_peer(&id.to_string());
+                            r.know_addr(invite.addr);
+                        })
+                        .await
+                    {
+                        Ok(()) => Response::done(false, format!("joining {id}")),
+                        Err(e) => Response::error(e),
+                    },
+                    Err(e) => Response::error(e),
+                }
+            }
+
+            Request::Ping { peer } => match self.peers.ping(&peer).await {
+                Ok(info) => Response::Ping(info),
+                Err(e) => Response::error(e),
+            },
+
+            Request::NetReport => Response::NetReport(self.net_info()),
 
             Request::ExecGrant {
                 key,
@@ -679,6 +972,16 @@ impl Daemon {
             ),
         }
     }
+}
+
+/// This machine's name, for the other side of an invite to show.
+fn hostname() -> Option<String> {
+    let name = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())?;
+    Some(name.split('.').next().unwrap_or(&name).to_string())
 }
 
 /// Parse an endpoint id, classified so a typo exits 2 rather than 1.
@@ -794,8 +1097,28 @@ pub async fn run(socket_path: &Path, opts: Options) -> Result<()> {
 
     info!("listening on {:?}", socket_path);
 
+    // Leave cleanly on the supervisor's stop signal. A daemon that just dies
+    // sends no CONNECTION_CLOSE, so every peer sits on the dead connection
+    // until the idle timeout says so; closing the endpoint tells them now,
+    // and `ig restart` comes back in a second instead of twenty.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("cannot listen for SIGTERM")?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .context("cannot listen for SIGINT")?;
+
     loop {
-        let stream = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = terminate.recv() => {
+                info!("stopping: SIGTERM");
+                break;
+            }
+            _ = interrupt.recv() => {
+                info!("stopping: SIGINT");
+                break;
+            }
+        };
+        let stream = match accepted {
             Ok((stream, _)) => stream,
             // Retry rather than return. Returning ends `run`, which ends the
             // process, so a transient accept failure -- out of descriptors, a
@@ -817,6 +1140,11 @@ pub async fn run(socket_path: &Path, opts: Options) -> Result<()> {
             }
         });
     }
+
+    daemon.peers.close_all("daemon stopping").await;
+    // Bounded: a peer that is not answering must not hold the stop up.
+    let _ = tokio::time::timeout(Duration::from_secs(2), daemon.endpoint.close()).await;
+    Ok(())
 }
 
 async fn handle_client(stream: UnixStream, daemon: Arc<Daemon>) -> Result<()> {

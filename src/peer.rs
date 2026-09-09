@@ -5,28 +5,65 @@
 //! a valid enrollment token. Anyone else is refused -- no announcement, no
 //! tunnel.
 
-use crate::enroll::{Pins, Tokens};
+use crate::enroll::{Claim, Pins, Tokens};
 use crate::grants::Grants;
-use crate::protocol::{BindingInfo, ErrorKind, Failure, PeerInfo, PeerMessage, ALPN};
+use crate::protocol::{BindingInfo, ErrorKind, Failure, PeerInfo, PeerMessage, PingInfo, ALPN};
 use crate::service::Services;
 use crate::tunnel::{self, PeerConnection};
 use anyhow::{anyhow, Context, Result};
 use dashmap::DashMap;
 use iroh::endpoint::Connection;
-use iroh::{Endpoint, EndpointId};
+use iroh::{Endpoint, EndpointId, TransportAddr, Watcher};
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{Mutex, Notify, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Mutex, Notify, RwLock};
 use tracing::{debug, error, info, warn};
 
 const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// The cap on the pause between dial attempts. It used to be a minute, which
+/// was the single biggest contributor to "the laptop woke up and the port did
+/// not come back for ages": once the pause had grown that long, a network that
+/// returned right after an attempt sat unused for the whole minute. Network
+/// changes now kick the dialer straight away (see `kick_dialers`), so the cap
+/// only bounds the polling rate against a peer that is genuinely down.
+const BACKOFF_MAX: Duration = Duration::from_secs(6);
+/// How long one dial attempt may take. Without this a dial to an unreachable
+/// peer blocks for the whole QUIC handshake timeout, which is the idle timeout
+/// again -- so every retry cost 30 seconds before the backoff even started.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// A connection that lived at least this long counts as having worked, and
+/// resets the dial backoff. One that died sooner did not -- the peer took the
+/// handshake and then hung up, as it does for a token it will not honour or a
+/// port it will not share -- and redialing at once just does it again. That
+/// was a storm of hundreds of refusals a second, on both sides' logs.
+const STABLE_AFTER: Duration = Duration::from_secs(10);
 /// How long an unknown incoming peer gets to present its enrollment token
 const ENROLL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a probed connection gets to prove it is alive
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a live connection is probed end to end. QUIC keep-alives only
+/// prove the transport is passing packets; a probe proves the peer's daemon is
+/// answering streams, which is the thing a tunnel actually needs. Two lost
+/// probes in a row close the connection so the dialer replaces it, instead of
+/// every new tunnel hanging on a connection nobody is answering.
+const PROBE_INTERVAL: Duration = Duration::from_secs(10);
+const PROBE_MISSES_TO_DROP: u32 = 2;
+/// A tunnel opened on a connection that has not heard from the peer this
+/// recently sends a probe alongside it. If the probe goes unanswered the
+/// connection is closed, and the tunnel with it, after `PROBE_TIMEOUT` --
+/// rather than after the transport's own idle timeout, which is the delay a
+/// client sees when it connects to a port whose peer has just gone away.
+const PROBE_IF_UNSEEN_FOR: Duration = Duration::from_secs(3);
+/// A probe opens its stream the way exec does, with the sentinel port, and
+/// then says which it is. The sentinel is the one value that is never a
+/// port, and exec already owns it on the wire, so the two share it and the
+/// bytes after it tell them apart: a probe leads with this magic, an exec
+/// request with a length prefix that can never spell it. An older peer that
+/// knows nothing of probes treats one as a malformed exec and closes the
+/// stream -- which still counts as an answer.
+pub(crate) const PROBE_MAGIC: &[u8; 4] = b"IGP1";
 
 /// Info about a connected peer
 pub(crate) struct Peer {
@@ -45,6 +82,25 @@ pub(crate) struct Peer {
     bindings: DashMap<u16, Binding>,
     /// Notified when a new connection replaces the current one
     conn_notify: Notify,
+    /// Notified when something learned the current connection is no good, or
+    /// the network changed: the dialer drops its backoff and tries now.
+    dial_kick: Notify,
+    /// Last measured application round trip, in microseconds; 0 when unknown
+    rtt_micros: AtomicU64,
+    /// Tunnels currently open through this connection, both directions
+    tunnels: AtomicU32,
+    /// When the peer last proved it was there: a probe answered, a message
+    /// arrived, a tunnel was opened
+    last_seen: RwLock<Option<Instant>>,
+    /// When the current connection was established
+    connected_since: RwLock<Option<Instant>>,
+    /// Why the last connection ended, or why the last dial failed. Cleared on
+    /// a successful connection. This is the line `status` shows for an offline
+    /// peer, so that "offline" comes with a reason rather than a log to read.
+    last_error: RwLock<Option<String>>,
+    /// Announced ports that could not be bound here, with the reason. A bind
+    /// failure used to exist only as a log line; `status` reads this.
+    bind_errors: DashMap<u16, String>,
     /// Set when peer is removed; signals connection loop to exit
     removed: AtomicBool,
 }
@@ -74,9 +130,69 @@ impl Peer {
             exposed_ports: RwLock::new(Vec::new()),
             bindings: DashMap::new(),
             conn_notify: Notify::new(),
+            dial_kick: Notify::new(),
+            rtt_micros: AtomicU64::new(0),
+            tunnels: AtomicU32::new(0),
+            last_seen: RwLock::new(None),
+            connected_since: RwLock::new(None),
+            last_error: RwLock::new(None),
+            bind_errors: DashMap::new(),
             removed: AtomicBool::new(false),
         })
     }
+
+    async fn seen(&self) {
+        *self.last_seen.write().await = Some(Instant::now());
+    }
+
+    async fn set_error(&self, error: impl Into<String>) {
+        *self.last_error.write().await = Some(error.into());
+    }
+
+    /// The live connection, if there is one. `close_reason` is the cheap test:
+    /// a connection the transport has already given up on must not be handed
+    /// to a new tunnel, which would then sit on it until its own timeout.
+    async fn live_connection(&self) -> Option<Connection> {
+        let guard = self.connection.read().await;
+        guard
+            .as_ref()
+            .filter(|c| c.close_reason().is_none())
+            .cloned()
+    }
+
+    /// The path the connection is currently sending on, as one line, with
+    /// the round trip, loss and congestion window the transport reports for
+    /// it. The transport's smoothed RTT rather than the last probe's: a probe
+    /// that happened to straddle a blackout reports seconds, and would keep
+    /// saying so until the next one.
+    fn describe_path(conn: &Connection) -> Option<(String, Option<Duration>, u64, u64)> {
+        let paths = conn.paths().get();
+        let selected = paths
+            .iter()
+            .find(|p| p.is_selected() && !p.is_closed())
+            .or_else(|| paths.iter().find(|p| !p.is_closed()))?;
+        let described = match selected.remote_addr() {
+            TransportAddr::Ip(addr) => format!("direct {addr}"),
+            TransportAddr::Relay(url) => format!("relay {url}"),
+            other => format!("{other:?}"),
+        };
+        let (lost, cwnd) = selected
+            .stats()
+            .map(|s| (s.lost_packets, s.cwnd))
+            .unwrap_or((0, 0));
+        Some((described, selected.rtt(), lost, cwnd))
+    }
+}
+
+/// What a newly enrolled peer was promised by the invite it presented. The
+/// manager cannot record grants itself -- the record belongs to the daemon --
+/// so it reports the enrollment and the daemon grants and remembers.
+#[derive(Debug)]
+pub struct Enrolled {
+    pub key: EndpointId,
+    pub label: String,
+    pub ports: Vec<u16>,
+    pub exec: Option<Vec<String>>,
 }
 
 pub struct PeerManager {
@@ -103,6 +219,9 @@ pub struct PeerManager {
     /// not here cannot exec. Behind an `Arc` so the accept loop can hand a clone
     /// to each per-stream task, the way `grants` and `services` are.
     exec_grants: Arc<DashMap<EndpointId, Vec<String>>>,
+    /// Where a completed enrollment is reported, so the daemon can apply what
+    /// the invite promised
+    enrolled: mpsc::UnboundedSender<Enrolled>,
 }
 
 impl PeerManager {
@@ -112,6 +231,7 @@ impl PeerManager {
         tokens: Arc<Tokens>,
         pins: Pins,
         services: Arc<Services>,
+        enrolled: mpsc::UnboundedSender<Enrolled>,
     ) -> Self {
         Self {
             peers: DashMap::new(),
@@ -123,6 +243,27 @@ impl PeerManager {
             binds: DashMap::new(),
             bind_lock: Mutex::new(()),
             exec_grants: Arc::new(DashMap::new()),
+            enrolled,
+        }
+    }
+
+    /// Close every connection with a reason the other side can show. The
+    /// endpoint close that follows would say only "0"; this says why.
+    pub async fn close_all(&self, reason: &str) {
+        for entry in self.peers.iter() {
+            if let Some(conn) = entry.value().live_connection().await {
+                conn.close(0u32.into(), reason.as_bytes());
+            }
+        }
+    }
+
+    /// Tell every dialer to forget its backoff and try now. Called when the
+    /// endpoint's own addresses change -- the laptop woke up, the Wi-Fi
+    /// switched -- which is exactly when the last attempt's failure stopped
+    /// meaning anything.
+    pub fn kick_dialers(&self) {
+        for entry in self.peers.iter() {
+            entry.value().dial_kick.notify_one();
         }
     }
 
@@ -193,11 +334,30 @@ impl PeerManager {
         ticket: &str,
         enroll_token: Option<String>,
     ) -> Result<()> {
+        self.add_peer_named(ticket, enroll_token, None).await
+    }
+
+    /// `add_peer`, and call it `name` if it has no label yet. An invite carries
+    /// the inviter's hostname so the joining side is not left with hex.
+    pub async fn add_peer_named(
+        self: &Arc<Self>,
+        ticket: &str,
+        enroll_token: Option<String>,
+        name: Option<String>,
+    ) -> Result<()> {
         let endpoint_id: EndpointId = ticket
             .parse()
             .map_err(|e| Failure::new(ErrorKind::Invalid, format!("invalid ticket: {e}")))?;
 
         self.ensure_dial_peer(endpoint_id, enroll_token).await;
+        if let Some(name) = name {
+            if let Some(peer) = self.peers.get(&endpoint_id).map(|e| e.value().clone()) {
+                let mut label = peer.label.write().await;
+                if label.is_none() {
+                    *label = Some(name);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -291,13 +451,27 @@ impl PeerManager {
 
         loop {
             let has_conn = peer.connection.read().await.is_some();
+            // Whether the last connection earned a fresh start, or was cut
+            // short and should be treated as one more failed attempt.
+            let mut short_lived = false;
             if has_conn {
+                let since = *peer.connected_since.read().await;
                 if let Err(e) = Self::run_connection(&manager, &peer).await {
                     if peer.removed.load(Ordering::Relaxed) {
                         return;
                     }
                     warn!("{} disconnected: {}", peer.endpoint_id, e);
+                    // A local close already said why; the transport's word
+                    // for it ("closed") would only replace that with less.
+                    if peer.last_error.read().await.is_none() {
+                        peer.set_error(format!("disconnected: {e:#}")).await;
+                    }
                 }
+                short_lived = since.is_some_and(|t| t.elapsed() < STABLE_AFTER);
+                if !short_lived {
+                    backoff = BACKOFF_INITIAL;
+                }
+                *peer.connected_since.write().await = None;
             }
 
             if peer.removed.load(Ordering::Relaxed) {
@@ -314,16 +488,32 @@ impl PeerManager {
                 continue;
             }
 
-            // Reconnect with exponential backoff
+            // Reconnect with exponential backoff. A connection the peer hung
+            // up on straight away sits out the current backoff first, the way
+            // a failed dial does; only a connection that lasted resets it.
+            if short_lived {
+                debug!(
+                    "{} hung up within {STABLE_AFTER:?}; waiting {backoff:?} before redialing",
+                    peer.endpoint_id
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = peer.conn_notify.notified() => {
+                        info!("{} reconnected via incoming connection", peer.endpoint_id);
+                        continue;
+                    }
+                }
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+            }
             loop {
                 if peer.removed.load(Ordering::Relaxed) {
                     return;
                 }
 
-                match manager.endpoint.connect(peer.endpoint_id, ALPN).await {
+                match Self::dial(&manager.endpoint, peer.endpoint_id).await {
                     Ok(conn) => {
                         info!("reconnected to {}", peer.endpoint_id);
-                        *peer.connection.write().await = Some(conn.clone());
+                        Self::install_connection(&peer, conn.clone()).await;
                         // Re-present the enroll token in case the peer never
                         // processed it (it ignores the message once we are pinned)
                         let enroll_token = peer.enroll_token.read().await.clone();
@@ -334,42 +524,86 @@ impl PeerManager {
                             }
                         }
                         Self::send_exposed_ports_to_peer(&peer, &manager.grants).await;
-                        backoff = BACKOFF_INITIAL;
+                        // Not reset here: the connection has to last before
+                        // it counts. See STABLE_AFTER.
                         break;
                     }
                     Err(e) => {
                         warn!("reconnect to {} failed: {}", peer.endpoint_id, e);
+                        peer.set_error(format!("dial failed: {e:#}")).await;
                     }
                 }
 
                 info!("reconnecting to {} in {:?}", peer.endpoint_id, backoff);
 
-                // Wait for backoff, but wake early if an incoming connection arrives
+                // Wait for backoff, but wake early if an incoming connection
+                // arrives or something asks for a retry now
                 tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
+                    _ = tokio::time::sleep(backoff) => {
+                        backoff = (backoff * 2).min(BACKOFF_MAX);
+                    }
                     _ = peer.conn_notify.notified() => {
                         info!("{} reconnected via incoming connection", peer.endpoint_id);
                         backoff = BACKOFF_INITIAL;
                         break;
                     }
+                    _ = peer.dial_kick.notified() => {
+                        debug!("retrying {} now", peer.endpoint_id);
+                        backoff = BACKOFF_INITIAL;
+                    }
                 }
-                backoff = (backoff * 2).min(BACKOFF_MAX);
             }
         }
     }
 
+    /// One bounded dial attempt.
+    async fn dial(endpoint: &Endpoint, id: EndpointId) -> Result<Connection> {
+        match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(id, ALPN)).await {
+            Ok(Ok(conn)) => Ok(conn),
+            Ok(Err(e)) => Err(anyhow!("{e:#}")),
+            Err(_) => Err(anyhow!("no answer within {:?}", CONNECT_TIMEOUT)),
+        }
+    }
+
+    /// Make `conn` the peer's connection and reset what `status` says about it.
+    async fn install_connection(peer: &Arc<Peer>, conn: Connection) {
+        *peer.connection.write().await = Some(conn);
+        *peer.connected_since.write().await = Some(Instant::now());
+        *peer.last_error.write().await = None;
+        peer.seen().await;
+    }
+
     /// Unified connection handler: accepts both uni streams (control messages)
-    /// and bi streams (tunnel requests) on the current connection.
+    /// and bi streams (tunnel requests) on the current connection. Returns
+    /// when the connection is unusable.
+    ///
+    /// The prober runs beside it as its own task, never in this loop. It was
+    /// once a `select!` arm here, and that deadlocked two daemons whose timers
+    /// fired together: each sat in its probe's await, and while it did the
+    /// other side's probe stream went unaccepted -- so both timed out, twice,
+    /// and both dropped a perfectly good connection.
     async fn run_connection(manager: &Arc<PeerManager>, peer: &Arc<Peer>) -> Result<()> {
         let conn = {
             let guard = peer.connection.read().await;
             guard.clone().ok_or_else(|| anyhow!("disconnected"))?
         };
 
+        let prober = tokio::spawn(Self::probe_loop(conn.clone(), peer.clone()));
+        let served = Self::accept_streams(manager, peer, &conn).await;
+        prober.abort();
+        served
+    }
+
+    async fn accept_streams(
+        manager: &Arc<PeerManager>,
+        peer: &Arc<Peer>,
+        conn: &Connection,
+    ) -> Result<()> {
         loop {
             tokio::select! {
                 result = conn.accept_uni() => {
                     let recv = result?;
+                    peer.seen().await;
                     let manager = manager.clone();
                     let peer = peer.clone();
                     tokio::spawn(async move {
@@ -378,6 +612,7 @@ impl PeerManager {
                 }
                 result = conn.accept_bi() => {
                     let (send, recv) = result?;
+                    peer.seen().await;
                     let grants = manager.grants.clone();
                     let services = manager.services.clone();
                     let exec_grants = manager.exec_grants.clone();
@@ -390,6 +625,105 @@ impl PeerManager {
                 }
             }
         }
+    }
+
+    /// Probe `conn` on a timer for as long as it lives. Two misses in a row
+    /// close it, which ends `accept_streams` and hands the peer back to the
+    /// dialer. The first probe goes out after a second rather than a full
+    /// interval, so `status` has a latency to show almost as soon as it shows
+    /// online.
+    async fn probe_loop(conn: Connection, peer: Arc<Peer>) {
+        let mut timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            PROBE_INTERVAL,
+        );
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut misses = 0u32;
+        loop {
+            timer.tick().await;
+            if conn.close_reason().is_some() {
+                return;
+            }
+            match Self::probe(&conn).await {
+                Some(rtt) => {
+                    misses = 0;
+                    peer.rtt_micros
+                        .store(rtt.as_micros() as u64, Ordering::Relaxed);
+                    peer.seen().await;
+                }
+                None => {
+                    misses += 1;
+                    warn!(
+                        "{} did not answer a probe ({misses}/{PROBE_MISSES_TO_DROP})",
+                        peer.endpoint_id
+                    );
+                    if misses >= PROBE_MISSES_TO_DROP {
+                        peer.set_error(format!("no answer to {misses} probes in a row"))
+                            .await;
+                        conn.close(0u32.into(), b"probe lost");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One application-level round trip: open a stream, ask for the probe
+    /// port, wait for anything back. Returns how long it took, or None.
+    ///
+    /// Any reply counts, including a bare close: a peer running an older build
+    /// refuses port 0 as ungranted, which still proves its daemon is there.
+    async fn probe(conn: &Connection) -> Option<Duration> {
+        if conn.close_reason().is_some() {
+            return None;
+        }
+        let started = Instant::now();
+        let nonce: [u8; 8] = rand::random();
+        let exchange = async {
+            let (mut send, mut recv) = conn.open_bi().await.ok()?;
+            send.write_all(&crate::exec::SENTINEL_PORT.to_be_bytes())
+                .await
+                .ok()?;
+            send.write_all(PROBE_MAGIC).await.ok()?;
+            send.write_all(&nonce).await.ok()?;
+            let _ = send.finish();
+            let _ = recv.read_to_end(64).await;
+            Some(())
+        };
+        let answered = tokio::time::timeout(PROBE_TIMEOUT, exchange)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        (answered && conn.close_reason().is_none()).then(|| started.elapsed())
+    }
+
+    /// Probe one connected peer on demand. This is `ig ping`.
+    pub async fn ping(&self, spec: &str) -> Result<PingInfo> {
+        let peer = self.resolve_connected(spec).await?;
+        let conn = peer
+            .live_connection()
+            .await
+            .ok_or_else(|| Failure::new(ErrorKind::Unavailable, "peer is offline"))?;
+        let rtt = Self::probe(&conn).await.ok_or_else(|| {
+            Failure::new(
+                ErrorKind::Unavailable,
+                format!(
+                    "no answer from {} within {:?}",
+                    peer.endpoint_id, PROBE_TIMEOUT
+                ),
+            )
+        })?;
+        peer.rtt_micros
+            .store(rtt.as_micros() as u64, Ordering::Relaxed);
+        peer.seen().await;
+        let label = peer.label.read().await.clone();
+        Ok(PingInfo {
+            key: peer.endpoint_id.to_string(),
+            label,
+            path: Peer::describe_path(&conn).map(|(p, ..)| p),
+            rtt_ms: rtt.as_secs_f64() * 1000.0,
+        })
     }
 
     async fn handle_uni_stream(
@@ -440,10 +774,21 @@ impl PeerManager {
         recv.read_exact(&mut buf).await?;
         let port = u16::from_be_bytes(buf);
 
-        // The sentinel is not a port: it means "run my exec command". Intercept
-        // it before the grant/services path, since exec is authorized per peer,
-        // not per port, and never becomes a local listener.
+        // The sentinel is not a port: it is a probe or an exec request, and
+        // the next four bytes say which. Both are intercepted before the
+        // grant/services path -- a probe is answered for every connected peer,
+        // being connected is its authorization, and exec is authorized per
+        // peer rather than per port. Neither ever becomes a local listener.
         if port == crate::exec::SENTINEL_PORT {
+            let mut head = [0u8; 4];
+            recv.read_exact(&mut head).await?;
+            if &head == PROBE_MAGIC {
+                let mut send = send;
+                let nonce = recv.read_to_end(64).await.unwrap_or_default();
+                let _ = send.write_all(&nonce).await;
+                let _ = send.finish();
+                return Ok(());
+            }
             let Some(command) = exec_grants
                 .get(&peer.endpoint_id)
                 .map(|e| e.value().clone())
@@ -452,6 +797,9 @@ impl PeerManager {
                 return Ok(());
             };
             info!("exec request from {}", peer.endpoint_id);
+            // The four bytes already read are the start of the request; hand
+            // them back ahead of the rest of the stream.
+            let recv = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(head), recv);
             return crate::exec::serve(&command, send, recv).await;
         }
 
@@ -465,6 +813,7 @@ impl PeerManager {
             return Ok(());
         }
         info!("tunnel request for port {}", port);
+        let _open = TunnelGuard::open(peer);
         services.serve(port, peer.endpoint_id, send, recv).await
     }
 
@@ -521,8 +870,14 @@ impl PeerManager {
     /// listener is live from here, and a failed bind must not leave a phantom
     /// entry, since a port with no binding is retried on the next announce.
     async fn create_binding(&self, peer: &Arc<Peer>, port: u16) {
-        if let Err(e) = self.try_create_binding(peer, port).await {
-            error!("binding port {} failed: {}", port, e);
+        match self.try_create_binding(peer, port).await {
+            Ok(()) => {
+                peer.bind_errors.remove(&port);
+            }
+            Err(e) => {
+                error!("binding port {} failed: {:#}", port, e);
+                peer.bind_errors.insert(port, format!("{e:#}"));
+            }
         }
     }
 
@@ -645,39 +1000,27 @@ impl PeerManager {
     }
 
     /// Is this peer's connection actually alive? A connection can look
-    /// open for up to the QUIC idle timeout after the peer dies, so ask:
-    /// request a tunnel to port 0 (never grantable) and wait for the peer
-    /// to refuse it. Any stream response within PROBE_TIMEOUT means alive.
+    /// open for a while after the peer dies, so ask, and take the answer as
+    /// the peer's latest sighting.
     async fn probe_peer(peer: &Arc<Peer>) -> bool {
-        let conn = {
-            let guard = peer.connection.read().await;
-            match guard.as_ref() {
-                Some(conn) if conn.close_reason().is_none() => conn.clone(),
-                _ => return false,
+        let Some(conn) = peer.live_connection().await else {
+            return false;
+        };
+        match Self::probe(&conn).await {
+            Some(rtt) => {
+                peer.rtt_micros
+                    .store(rtt.as_micros() as u64, Ordering::Relaxed);
+                peer.seen().await;
+                true
             }
-        };
-
-        let probe = async {
-            let (mut send, mut recv) = conn.open_bi().await.ok()?;
-            send.write_all(&0u16.to_be_bytes()).await.ok()?;
-            let _ = send.finish();
-            // Alive peers close the stream promptly (ungranted port);
-            // either a clean end or a reset counts as a response
-            let _ = recv.read_to_end(16).await;
-            Some(())
-        };
-
-        let responded = tokio::time::timeout(PROBE_TIMEOUT, probe)
-            .await
-            .ok()
-            .flatten()
-            .is_some();
-        responded && conn.close_reason().is_none()
+            None => false,
+        }
     }
 
     /// Release one binding, waiting for its task to finish so the
     /// TcpListener is actually dropped before the port is reused
     async fn release_binding(peer: &Arc<Peer>, port: u16) {
+        peer.bind_errors.remove(&port);
         if let Some((_, binding)) = peer.bindings.remove(&port) {
             binding.handle.abort();
             let _ = binding.handle.await;
@@ -704,6 +1047,8 @@ impl PeerManager {
         if let Some(conn) = peer.connection.write().await.take() {
             conn.close(0u32.into(), reason.as_bytes());
         }
+        *peer.connected_since.write().await = None;
+        peer.set_error(reason).await;
 
         let ports: Vec<u16> = peer.bindings.iter().map(|e| *e.key()).collect();
         for port in ports {
@@ -809,6 +1154,9 @@ impl PeerManager {
             }
             *conn_guard = Some(conn.clone());
             drop(conn_guard);
+            *peer.connected_since.write().await = Some(Instant::now());
+            *peer.last_error.write().await = None;
+            peer.seen().await;
 
             peer.conn_notify.notify_one();
             info!("{} reconnected", remote_id);
@@ -856,8 +1204,12 @@ impl PeerManager {
         })
         .await;
 
-        let label = match claim {
-            Ok(Ok(Some(label))) => label,
+        let Claim {
+            label,
+            ports: promised,
+            exec,
+        } = match claim {
+            Ok(Ok(Some(claim))) => claim,
             _ => {
                 info!("refused unauthorized peer {}", remote_id);
                 conn.close(0u32.into(), b"not authorized");
@@ -917,7 +1269,7 @@ impl PeerManager {
 
         let peer = match existing {
             Some(peer) => {
-                *peer.label.write().await = Some(label);
+                *peer.label.write().await = Some(label.clone());
                 if let Some(old) = peer.connection.write().await.replace(conn) {
                     old.close(0u32.into(), b"replaced");
                 }
@@ -931,6 +1283,21 @@ impl PeerManager {
                 enrolled
             }
         };
+        *peer.connected_since.write().await = Some(Instant::now());
+        *peer.last_error.write().await = None;
+        peer.seen().await;
+
+        // What the invite promised is the daemon's to grant and record. It is
+        // reported before the announcement below so the grants are in place by
+        // the time this peer hears what it may reach.
+        if !promised.is_empty() || exec.is_some() {
+            let _ = self.enrolled.send(Enrolled {
+                key: remote_id,
+                label,
+                ports: promised,
+                exec,
+            });
+        }
 
         if let Some(ports) = early_ports {
             self.update_peer_ports(&peer, ports).await;
@@ -965,21 +1332,46 @@ impl PeerManager {
         self.peers.iter().map(|e| *e.key()).collect()
     }
 
-    /// List all peers
+    /// List all peers, with everything `status` shows about each
     pub async fn list(&self) -> Vec<PeerInfo> {
         let mut result = Vec::new();
         for entry in self.peers.iter() {
             let peer = entry.value();
-            let connected = {
-                let conn = peer.connection.read().await;
-                conn.as_ref()
-                    .map(|c| c.close_reason().is_none())
-                    .unwrap_or(false)
+            let conn = peer.live_connection().await;
+            let (path, tx_bytes, rx_bytes) = match &conn {
+                Some(conn) => {
+                    let stats = conn.stats();
+                    (
+                        Peer::describe_path(conn),
+                        stats.udp_tx.bytes,
+                        stats.udp_rx.bytes,
+                    )
+                }
+                None => (None, 0, 0),
+            };
+            let (path, rtt, lost_packets, cwnd) = match path {
+                Some((p, rtt, lost, cwnd)) => (Some(p), rtt, lost, cwnd),
+                None => (None, None, 0, 0),
             };
             result.push(PeerInfo {
                 key: peer.endpoint_id.to_string(),
                 label: peer.label.read().await.clone(),
-                online: connected,
+                online: conn.is_some(),
+                dial: peer.dial.load(Ordering::Relaxed),
+                path,
+                rtt_ms: rtt.map(|d| d.as_secs_f64() * 1000.0),
+                tx_bytes,
+                rx_bytes,
+                tunnels: peer.tunnels.load(Ordering::Relaxed),
+                lost_packets,
+                cwnd,
+                last_seen_secs: peer.last_seen.read().await.map(|t| t.elapsed().as_secs()),
+                connected_secs: peer
+                    .connected_since
+                    .read()
+                    .await
+                    .map(|t| t.elapsed().as_secs()),
+                last_error: peer.last_error.read().await.clone(),
                 they_expose: peer.exposed_ports.read().await.clone(),
                 exec: self
                     .exec_grants
@@ -998,11 +1390,21 @@ impl PeerManager {
             for binding in peer.bindings.iter() {
                 result.push(BindingInfo {
                     port: *binding.key(),
-                    local: binding.value().local,
+                    local: Some(binding.value().local),
                     peer: peer.endpoint_id.to_string(),
+                    error: None,
+                });
+            }
+            for failed in peer.bind_errors.iter() {
+                result.push(BindingInfo {
+                    port: *failed.key(),
+                    local: None,
+                    peer: peer.endpoint_id.to_string(),
+                    error: Some(failed.value().clone()),
                 });
             }
         }
+        result.sort_by_key(|b| b.port);
         result
     }
 
@@ -1015,20 +1417,91 @@ impl PeerManager {
     }
 }
 
+/// Keeps a peer's live tunnel count right for as long as a tunnel is open.
+pub struct TunnelGuard(Arc<Peer>);
+
+impl TunnelGuard {
+    fn open(peer: &Arc<Peer>) -> Self {
+        peer.tunnels.fetch_add(1, Ordering::Relaxed);
+        Self(peer.clone())
+    }
+}
+
+impl Drop for TunnelGuard {
+    fn drop(&mut self) {
+        self.0.tunnels.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl PeerConnection for Arc<Peer> {
+    type Guard = TunnelGuard;
+
     async fn open_tunnel(
         &self,
         port: u16,
     ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
-        let conn = self.connection.read().await;
-        let conn = conn.as_ref().ok_or_else(|| anyhow!("peer disconnected"))?;
+        // A connection the transport has given up on is refused here, so the
+        // client gets a reset now instead of a hang, and the dialer is woken
+        // in case it was sitting out a backoff.
+        let conn = self.live_connection().await.ok_or_else(|| {
+            self.dial_kick.notify_one();
+            anyhow!("peer disconnected")
+        })?;
 
-        let (mut send, recv) = conn.open_bi().await.context("failed to open stream")?;
+        let opened = async {
+            let (mut send, recv) = conn.open_bi().await.context("failed to open stream")?;
+            // Send the port number as first 2 bytes
+            send.write_all(&port.to_be_bytes()).await?;
+            Ok::<_, anyhow::Error>((send, recv))
+        };
+        let streams = match opened.await {
+            Ok(streams) => streams,
+            Err(e) => {
+                self.dial_kick.notify_one();
+                return Err(e);
+            }
+        };
 
-        // Send the port number as first 2 bytes
-        send.write_all(&port.to_be_bytes()).await?;
+        // Opening a stream proves nothing: QUIC lets this side open one
+        // without the peer's say-so. So if the peer has been quiet, check on
+        // it now, and take the connection down if it does not answer -- the
+        // tunnel just opened fails with it, which is the fast failure the
+        // client wants.
+        let quiet_for = self
+            .last_seen
+            .read()
+            .await
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::MAX);
+        if quiet_for > PROBE_IF_UNSEEN_FOR {
+            let peer = self.clone();
+            tokio::spawn(async move {
+                match PeerManager::probe(&conn).await {
+                    Some(rtt) => {
+                        peer.rtt_micros
+                            .store(rtt.as_micros() as u64, Ordering::Relaxed);
+                        peer.seen().await;
+                    }
+                    None => {
+                        warn!(
+                            "{} did not answer the probe sent with a tunnel; dropping the connection",
+                            peer.endpoint_id
+                        );
+                        peer.set_error(format!(
+                            "no answer within {PROBE_TIMEOUT:?} when a tunnel was opened"
+                        ))
+                        .await;
+                        conn.close(0u32.into(), b"probe lost");
+                        peer.dial_kick.notify_one();
+                    }
+                }
+            });
+        }
+        Ok(streams)
+    }
 
-        Ok((send, recv))
+    fn track(&self) -> Self::Guard {
+        TunnelGuard::open(self)
     }
 }
 

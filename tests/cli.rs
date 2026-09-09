@@ -162,21 +162,20 @@ fn what_the_socket_was_told_comes_back() {
 
     let d = Daemon::start_with_key(&socket, &key, &log, &[]);
     d.ok(&[
-        "port",
-        "expose",
+        "serve",
         "17001",
         "--to",
         peer,
         "--upstream",
         "kept.internal:1",
     ]);
-    d.ok(&["port", "expose", "17002", "--to", peer]);
-    d.ok(&["port", "unexpose", "17002"]);
-    d.ok(&["port", "bind", "17003", "--local", "17004"]);
+    d.ok(&["serve", "17002", "--to", peer]);
+    d.ok(&["unserve", "17002"]);
+    d.ok(&["bind", "17003", "--local", "17004"]);
     d.stop();
 
     let d = Daemon::start_with_key(&socket, &key, &log, &[]);
-    let ports = d.ok(&["port", "ls", "--format", "json"]);
+    let ports = d.ok(&["serve", "--format", "json"]);
     assert!(
         ports.contains("\"port\": 17001"),
         "a grant did not come back: {ports}"
@@ -232,7 +231,7 @@ fn startup_declarations_do_not_join_the_record() {
             "17010:17011",
         ],
     );
-    let ports = d.ok(&["port", "ls", "--format", "json"]);
+    let ports = d.ok(&["serve", "--format", "json"]);
     assert!(
         ports.contains("17009"),
         "-e did not apply for this run: {ports}"
@@ -242,11 +241,11 @@ fn startup_declarations_do_not_join_the_record() {
         "--service did not apply for this run"
     );
     // The mutation. Anything that writes the record will do.
-    d.ok(&["port", "bind", "17005", "--local", "17006"]);
+    d.ok(&["bind", "17005", "--local", "17006"]);
     d.stop();
 
     let d = Daemon::start_with_key(&socket, &key, &log, &[]);
-    let ports = d.ok(&["port", "ls", "--format", "json"]);
+    let ports = d.ok(&["serve", "--format", "json"]);
     let status = d.ok(&["status", "--format", "json"]);
     assert!(
         !ports.contains("17009"),
@@ -287,8 +286,7 @@ fn a_service_file_wins_for_the_run_without_replacing_the_record() {
 
     let d = Daemon::start_with_key(&socket, &key, &log, &[]);
     d.ok(&[
-        "port",
-        "expose",
+        "serve",
         "17001",
         "--to",
         peer,
@@ -299,16 +297,16 @@ fn a_service_file_wins_for_the_run_without_replacing_the_record() {
 
     let d = Daemon::start_with_key(&socket, &key, &log, &["--service", over.to_str().unwrap()]);
     assert!(
-        d.ok(&["port", "ls", "--format", "json"])
+        d.ok(&["serve", "--format", "json"])
             .contains("tcp from-file:1"),
         "the edited file did not win"
     );
-    d.ok(&["port", "bind", "17007", "--local", "17008"]);
+    d.ok(&["bind", "17007", "--local", "17008"]);
     d.stop();
 
     let d = Daemon::start_with_key(&socket, &key, &log, &[]);
     assert!(
-        d.ok(&["port", "ls", "--format", "json"])
+        d.ok(&["serve", "--format", "json"])
             .contains("tcp kept.internal:1"),
         "the record adopted the overlay, so the declaration it held is gone for good"
     );
@@ -503,8 +501,7 @@ fn list_names_what_backs_each_port() {
     let peer = "2ecee2029149000000000000000000000000000000000000000000000000abcd";
     d.ok(&["peer", "pin", peer, "--label", "outside"]);
     d.ok(&[
-        "port",
-        "expose",
+        "serve",
         "18080",
         "--to",
         peer,
@@ -512,26 +509,17 @@ fn list_names_what_backs_each_port() {
         routes.to_str().unwrap(),
     ]);
     d.ok(&[
-        "port",
-        "expose",
+        "serve",
         "15500",
         "--to",
         peer,
         "--upstream",
         "localhost:9201",
     ]);
-    d.ok(&[
-        "port",
-        "expose",
-        "16000",
-        "--to",
-        peer,
-        "--unix",
-        "/run/docker.sock",
-    ]);
-    d.ok(&["port", "expose", "19000", "--to", peer]);
+    d.ok(&["serve", "16000", "--to", peer, "--unix", "/run/docker.sock"]);
+    d.ok(&["serve", "19000", "--to", peer]);
 
-    let l = d.ok(&["port", "ls", "--format", "json"]);
+    let l = d.ok(&["serve", "--format", "json"]);
     assert!(l.contains("\"backend\": \"http (2 routes)\""), "{l}");
     assert!(l.contains("\"backend\": \"tcp localhost:9201\""), "{l}");
     assert!(l.contains("\"backend\": \"unix /run/docker.sock\""), "{l}");
@@ -550,24 +538,16 @@ fn unexpose_retires_the_service_however_it_is_spelled() {
     let peer = "2ecee2029149000000000000000000000000000000000000000000000000abcd";
 
     for spelling in [
-        vec!["port", "unexpose", "16000", "--to", peer],
-        vec!["port", "unexpose", "16000"],
+        vec!["unserve", "16000", "--to", peer],
+        vec!["unserve", "16000"],
     ] {
-        d.ok(&[
-            "port",
-            "expose",
-            "16000",
-            "--to",
-            peer,
-            "--unix",
-            "/run/docker.sock",
-        ]);
+        d.ok(&["serve", "16000", "--to", peer, "--unix", "/run/docker.sock"]);
         assert!(d
-            .ok(&["port", "ls", "--format", "json"])
+            .ok(&["serve", "--format", "json"])
             .contains("unix /run/docker.sock"));
 
         d.ok(&spelling);
-        let l = d.ok(&["port", "ls", "--format", "json"]);
+        let l = d.ok(&["serve", "--format", "json"]);
         assert!(
             !l.contains("/run/docker.sock"),
             "`ig {}` left a backend behind for a port nobody can reach: {l}",
@@ -591,8 +571,7 @@ fn removing_a_peer_retires_the_ports_only_it_could_reach() {
 
     d.ok(&["peer", "add", gone]);
     d.ok(&[
-        "port",
-        "expose",
+        "serve",
         "17100",
         "--to",
         gone,
@@ -602,9 +581,9 @@ fn removing_a_peer_retires_the_ports_only_it_could_reach() {
     d.ok(&["peer", "rm", gone]);
 
     d.ok(&["peer", "add", other]);
-    d.ok(&["port", "expose", "17100", "--to", other]);
+    d.ok(&["serve", "17100", "--to", other]);
 
-    let ports = d.ok(&["port", "ls", "--format", "json"]);
+    let ports = d.ok(&["serve", "--format", "json"]);
     assert!(
         !ports.contains("secret.internal:1"),
         "a removed peer's upstream was served to a peer that was never granted it: {ports}"
@@ -622,10 +601,9 @@ fn a_dry_run_reports_and_changes_nothing() {
     let peer = "2ecee2029149000000000000000000000000000000000000000000000000abcd";
     d.ok(&["peer", "pin", peer, "--label", "outside"]);
 
-    let before = d.ok(&["port", "ls", "--format", "json"]);
+    let before = d.ok(&["serve", "--format", "json"]);
     let out = d.ok(&[
-        "port",
-        "expose",
+        "serve",
         "17999",
         "--to",
         peer,
@@ -638,7 +616,7 @@ fn a_dry_run_reports_and_changes_nothing() {
     assert!(out.contains("\"dry_run\": true"), "{out}");
     assert_eq!(
         before,
-        d.ok(&["port", "ls", "--format", "json"]),
+        d.ok(&["serve", "--format", "json"]),
         "a dry run changed something"
     );
 }
@@ -650,12 +628,12 @@ fn the_exit_code_says_what_happened() {
     let unknown = "2ecee2029149000000000000000000000000000000000000000000000000abcd";
 
     assert_eq!(
-        d.code(&["port", "expose", "17998", "--to", "deadbeef"]),
+        d.code(&["serve", "17998", "--to", "deadbeef"]),
         2,
         "a bad key is invalid"
     );
     assert_eq!(
-        d.code(&["port", "unexpose", "17997", "--dry-run"]),
+        d.code(&["unserve", "17997", "--dry-run"]),
         0,
         "a dry run that would have succeeded exits 0"
     );
@@ -690,8 +668,7 @@ fn results_go_to_stdout_and_nothing_else_does() {
     let peer = "2ecee2029149000000000000000000000000000000000000000000000000abcd";
     d.ok(&["peer", "pin", peer, "--label", "outside"]);
     d.ok(&[
-        "port",
-        "expose",
+        "serve",
         "15500",
         "--to",
         peer,
@@ -701,7 +678,7 @@ fn results_go_to_stdout_and_nothing_else_does() {
 
     // A listing is a result: stdout carries it, stderr stays clean, so
     // `ig port ls 2>/dev/null` never loses data.
-    let out = d.run(&["port", "ls"]);
+    let out = d.run(&["serve"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("15500"));
     assert!(
         out.stderr.is_empty(),
@@ -711,7 +688,7 @@ fn results_go_to_stdout_and_nothing_else_does() {
 
     // An action is not a value, so text mode puts nothing on stdout at all and
     // `ig port expose ... >/dev/null` has nothing to discard.
-    let out = d.run(&["port", "expose", "19000", "--to", peer]);
+    let out = d.run(&["serve", "19000", "--to", peer]);
     assert!(
         out.stdout.is_empty(),
         "an action wrote to stdout: {}",
@@ -834,30 +811,22 @@ fn rust_log_can_quiet_the_daemon() {
     );
 }
 
-/// `--dry-run` prints the unit and touches nothing. `upgrade` is deliberately
+/// `--dry-run` prints the unit and touches nothing. `update` is deliberately
 /// not exercised anywhere: it needs GitHub and a token, and would fail for
 /// reasons that are not about ig.
 #[test]
-fn autostart_renders_a_unit_without_touching_the_system() {
+fn up_renders_a_unit_without_touching_the_system() {
     let sandbox = Sandbox::new();
     let socket = sandbox.path("a.sock");
-
-    let before = ig()
-        .args(["autostart", "status", "--format", "json"])
-        .output()
-        .unwrap();
+    // The unit `ig up` would write, as the daemon reports it. Read through a
+    // daemon because that is where the supervisor's state is shown now.
+    let d = Daemon::start(&sandbox, "up", &[]);
+    let before = d.ok(&["status", "--format", "json"]);
 
     let out = ig()
         .arg("--socket")
         .arg(&socket)
-        .args([
-            "autostart",
-            "install",
-            "--dry-run",
-            "--",
-            "--key",
-            "/tmp/x.key",
-        ])
+        .args(["up", "--dry-run", "--", "--key", "/tmp/x.key"])
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -878,11 +847,171 @@ fn autostart_renders_a_unit_without_touching_the_system() {
         "arguments after -- were dropped: {unit}"
     );
 
-    let after = ig()
-        .args(["autostart", "status", "--format", "json"])
-        .output()
-        .unwrap();
-    assert_eq!(before.stdout, after.stdout, "a dry run installed something");
+    let after = d.ok(&["status", "--format", "json"]);
+    let service = |s: &str| {
+        let v: serde_json::Value = serde_json::from_str(s).unwrap();
+        v["service"].clone()
+    };
+    assert_eq!(
+        service(&before),
+        service(&after),
+        "a dry run installed something"
+    );
+}
+
+/// An invite is one string that `join` takes whole: the address, the token,
+/// and a name for the inviter. Nothing about it needs the network to check --
+/// a daemon can mint one before it has a relay, and `join --dry-run` validates
+/// the string without dialing.
+#[test]
+fn an_invite_is_one_string_that_join_accepts() {
+    let sandbox = Sandbox::new();
+    let inviter = Daemon::start(&sandbox, "inviter", &[]);
+    let joiner = Daemon::start(&sandbox, "joiner", &[]);
+
+    let invite = inviter.ok(&["invite", "--label", "laptop", "--port", "5432,8080"]);
+    let inviter_id = inviter.ok(&["id"]).trim().to_string();
+    assert!(
+        invite.starts_with("igi"),
+        "an invite should be an iroh-style ticket: {invite}"
+    );
+    let json = inviter.ok(&["invite", "--label", "ci", "--format", "json"]);
+    assert!(json.contains("\"invite\": \"igi"), "{json}");
+
+    // Validated, not dialed: the peer list must not change.
+    joiner.ok(&["join", &invite, "--dry-run"]);
+    assert!(
+        !joiner
+            .ok(&["peer", "ls", "--format", "json"])
+            .contains(&inviter_id),
+        "a dry run recorded the peer"
+    );
+
+    // The real thing records dial intent, and the inviter's name comes with
+    // it so the joiner is not left with twelve hex characters.
+    joiner.ok(&["join", &invite]);
+    let peers = joiner.ok(&["peer", "ls", "--format", "json"]);
+    assert!(peers.contains(&inviter_id), "{peers}");
+    assert!(peers.contains("\"dial\": true"), "{peers}");
+
+    assert_eq!(joiner.code(&["join", "not-an-invite"]), 2);
+    assert_eq!(
+        inviter.code(&["join", &invite]),
+        2,
+        "a daemon joining its own invite should be refused as invalid"
+    );
+}
+
+/// A restart keeps the UDP port, so the direct addresses peers hold for this
+/// daemon stay good -- on a network with no lookup service in reach, that is
+/// the only way back.
+#[test]
+fn a_restart_binds_the_same_udp_port() {
+    let sandbox = Sandbox::new();
+    let (socket, key, log) = (
+        sandbox.path("a.sock"),
+        sandbox.path("a.key"),
+        sandbox.path("a.log"),
+    );
+    let port_of = |status: &str| -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(status).unwrap();
+        v["addrs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.as_str()?.rsplit(':').next().map(str::to_string))
+            .collect()
+    };
+
+    let d = Daemon::start_with_key(&socket, &key, &log, &[]);
+    let first = port_of(&d.ok(&["status", "--format", "json"]));
+    d.stop();
+    let remembered = std::fs::read_to_string(sandbox.path("a.key.port")).unwrap();
+    assert!(!first.is_empty(), "no addresses reported");
+    assert!(
+        first.contains(&remembered.trim().to_string()),
+        "the port file says {remembered} but the daemon reported {first:?}"
+    );
+
+    let d = Daemon::start_with_key(&socket, &key, &log, &[]);
+    let second = port_of(&d.ok(&["status", "--format", "json"]));
+    assert_eq!(first, second, "the port changed across a restart");
+}
+
+/// What an invite said about where the inviter is survives a restart, and
+/// leaves with the peer when it is removed.
+#[test]
+fn an_invites_addresses_are_kept_until_the_peer_is_removed() {
+    let sandbox = Sandbox::new();
+    let inviter = Daemon::start(&sandbox, "inviter", &[]);
+    let joiner = Daemon::start(&sandbox, "joiner", &[]);
+    let inviter_id = inviter.ok(&["id"]).trim().to_string();
+    let invite = inviter.ok(&["invite", "--label", "laptop"]);
+    joiner.ok(&["join", &invite]);
+
+    let state = || std::fs::read_to_string(sandbox.path("joiner.key.state.json")).unwrap();
+    let recorded: serde_json::Value = serde_json::from_str(&state()).unwrap();
+    assert!(
+        recorded["known_addrs"][&inviter_id].is_object(),
+        "the invite's addresses were not recorded: {}",
+        state()
+    );
+
+    joiner.ok(&["peer", "rm", &inviter_id]);
+    let recorded: serde_json::Value = serde_json::from_str(&state()).unwrap();
+    assert!(
+        recorded["known_addrs"][&inviter_id].is_null(),
+        "removing the peer left its addresses behind: {}",
+        state()
+    );
+}
+
+/// `ig serve` with no port lists; with options and no port there is nothing to
+/// attach them to, and saying so beats silently listing.
+#[test]
+fn serve_without_a_port_lists_and_options_need_one() {
+    let sandbox = Sandbox::new();
+    let d = Daemon::start(&sandbox, "serve", &[]);
+    let peer = "2ecee2029149000000000000000000000000000000000000000000000000abcd";
+    d.ok(&["serve", "15600", "--to", peer, "--upstream", "x.internal:1"]);
+
+    let listed = d.ok(&["serve", "--format", "json"]);
+    assert!(listed.contains("\"port\": 15600"), "{listed}");
+    assert!(listed.contains("\"served\""), "{listed}");
+
+    assert_eq!(d.code(&["serve", "--upstream", "x.internal:1"]), 2);
+    assert_eq!(d.code(&["serve", "--to", peer]), 2);
+}
+
+/// `status` answers the questions a person has about a peer without a log to
+/// read: is it up, do we dial it, when was it last seen, and why not.
+#[test]
+fn status_says_why_a_peer_is_offline() {
+    let sandbox = Sandbox::new();
+    let d = Daemon::start(&sandbox, "why", &[]);
+    let peer = "2ecee2029149000000000000000000000000000000000000000000000000abcd";
+    d.ok(&["peer", "pin", peer, "--label", "vm"]);
+    d.ok(&["peer", "add", peer]);
+
+    let status = d.ok(&["status", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_str(&status).unwrap();
+    let p = &v["peers"][0];
+    assert_eq!(p["online"], false);
+    assert_eq!(p["dial"], true);
+    assert_eq!(p["tunnels"], 0);
+    assert!(p["last_seen_secs"].is_null(), "never seen, so no timestamp");
+    assert!(v["relay"].is_string() || v["relay"].is_null());
+    assert!(v["service"].is_object() || v["service"].is_null());
+
+    let text = d.ok(&["status"]);
+    assert!(text.contains("offline"), "{text}");
+    assert!(text.contains("dialing"), "{text}");
+    assert!(text.contains("never seen"), "{text}");
+
+    // netcheck is the endpoint's own view, and answers even before a report
+    // has finished.
+    let net = d.ok(&["netcheck", "--format", "json"]);
+    assert!(net.contains("\"reported\""), "{net}");
 }
 
 /// Generated by walking clap's own definition, so it cannot drift from what `ig`
@@ -902,12 +1031,23 @@ fn the_schema_describes_the_command_tree() {
         .collect();
     for want in [
         "daemon",
+        "up",
+        "down",
+        "restart",
         "id",
         "status",
+        "ping",
+        "netcheck",
+        "invite",
+        "join",
         "peer",
-        "port",
-        "autostart",
-        "upgrade",
+        "serve",
+        "unserve",
+        "bind",
+        "exec",
+        "send",
+        "recv",
+        "update",
         "completion",
     ] {
         assert!(

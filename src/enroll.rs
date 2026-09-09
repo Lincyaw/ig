@@ -1,8 +1,9 @@
 //! Enrollment - one-time tokens minted by the operator, and pinned peers.
 //!
-//! `grant-token --label <name>` mints a token; a workload presents it on
-//! first connect (`--enroll TOKEN`). A valid claim pins the workload's key
-//! under that label and consumes the token. Pins persist across restarts.
+//! `ig invite --label <name>` mints a token (and `ig peer token` mints a bare
+//! one); a peer presents it on first connect. A valid claim pins the peer's key
+//! under that label, hands the daemon whatever the token promised, and
+//! consumes the token. Pins persist across restarts.
 
 use anyhow::{Context, Result};
 use rand::Rng;
@@ -17,7 +18,21 @@ pub const TOKEN_TTL: Duration = Duration::from_secs(5 * 60);
 
 struct PendingToken {
     label: String,
+    /// Ports to grant the peer that claims it, and whether it may exec. An
+    /// invite carries these so the operator can say, in one command, both who
+    /// may come in and what they get -- instead of minting, waiting for the
+    /// peer to appear, and only then being able to name it in a grant.
+    ports: Vec<u16>,
+    exec: Option<Vec<String>>,
     expires: Instant,
+}
+
+/// What a claimed token was minted with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Claim {
+    pub label: String,
+    pub ports: Vec<u16>,
+    pub exec: Option<Vec<String>>,
 }
 
 /// One-time enrollment tokens, in-memory (a daemon restart voids them)
@@ -27,11 +42,17 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    pub fn mint(&self, label: String) -> String {
-        self.mint_with_ttl(label, TOKEN_TTL)
+    pub fn mint(&self, label: String, ports: Vec<u16>, exec: Option<Vec<String>>) -> String {
+        self.mint_with_ttl(label, ports, exec, TOKEN_TTL)
     }
 
-    fn mint_with_ttl(&self, label: String, ttl: Duration) -> String {
+    fn mint_with_ttl(
+        &self,
+        label: String,
+        ports: Vec<u16>,
+        exec: Option<Vec<String>>,
+        ttl: Duration,
+    ) -> String {
         let bytes: [u8; 32] = rand::rng().random();
         let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
         let now = Instant::now();
@@ -45,19 +66,25 @@ impl Tokens {
             token.clone(),
             PendingToken {
                 label,
+                ports,
+                exec,
                 expires: now + ttl,
             },
         );
         token
     }
 
-    /// Claim a token. Single use: a valid claim consumes it and returns its
-    /// label; reused, expired, or unknown tokens return None.
-    pub fn claim(&self, token: &str) -> Option<String> {
+    /// Claim a token. Single use: a valid claim consumes it and returns what
+    /// it was minted with; reused, expired, or unknown tokens return None.
+    pub fn claim(&self, token: &str) -> Option<Claim> {
         let mut pending = self.pending.lock().unwrap();
         let now = Instant::now();
         pending.retain(|_, t| t.expires > now);
-        pending.remove(token).map(|t| t.label)
+        pending.remove(token).map(|t| Claim {
+            label: t.label,
+            ports: t.ports,
+            exec: t.exec,
+        })
     }
 }
 
@@ -129,8 +156,15 @@ mod tests {
     #[test]
     fn token_is_single_use() {
         let tokens = Tokens::default();
-        let token = tokens.mint("rustdev".to_string());
-        assert_eq!(tokens.claim(&token), Some("rustdev".to_string()));
+        let token = tokens.mint("rustdev".to_string(), vec![5432], None);
+        assert_eq!(
+            tokens.claim(&token),
+            Some(Claim {
+                label: "rustdev".to_string(),
+                ports: vec![5432],
+                exec: None,
+            })
+        );
         assert_eq!(tokens.claim(&token), None);
     }
 
@@ -143,7 +177,7 @@ mod tests {
     #[test]
     fn expired_token_fails() {
         let tokens = Tokens::default();
-        let token = tokens.mint_with_ttl("rustdev".to_string(), Duration::ZERO);
+        let token = tokens.mint_with_ttl("rustdev".to_string(), vec![], None, Duration::ZERO);
         assert_eq!(tokens.claim(&token), None);
     }
 
@@ -155,9 +189,9 @@ mod tests {
     fn minting_clears_out_what_has_expired() {
         let tokens = Tokens::default();
         for _ in 0..4 {
-            tokens.mint_with_ttl("nobody-came".to_string(), Duration::ZERO);
+            tokens.mint_with_ttl("nobody-came".to_string(), vec![], None, Duration::ZERO);
         }
-        let live = tokens.mint("rustdev".to_string());
+        let live = tokens.mint("rustdev".to_string(), vec![], None);
 
         let pending = tokens.pending.lock().unwrap();
         assert_eq!(pending.len(), 1, "expired tokens were kept");
